@@ -15,6 +15,23 @@ import * as storage from "./storage";
 let gradientSettings: GradientSettings;
 let dynamicMultipliers: DynamicMultipliers = { ...DEFAULT_DYNAMIC_MULTIPLIERS };
 
+const FULLSCREEN_STATE_EVENT = "bls:fullscreen-state";
+const FULLSCREEN_REQUEST_STATE_EVENT = "bls:fullscreen-request-state";
+
+const publishFullscreenState = (): void => {
+  if (!gradientSettings) return;
+  window.dispatchEvent(
+    new CustomEvent(FULLSCREEN_STATE_EVENT, {
+      detail: {
+        settings: gradientSettings,
+        multipliers: dynamicMultipliers,
+      },
+    })
+  );
+};
+
+window.addEventListener(FULLSCREEN_REQUEST_STATE_EVENT, publishFullscreenState);
+
 const getCurrentPageType = (): "player" | "homepage" | "search" | "other" => {
   const hasPlayerPage = !!document.getElementById("player-page");
   const hasSearchPage = !!document.getElementById("search-page");
@@ -41,6 +58,7 @@ const getTargetSelectorFromPageType = (pageType: "player" | "homepage" | "search
 const handleBeatDetected = (multipliers: DynamicMultipliers): void => {
   dynamicMultipliers = { ...multipliers };
   kawarpManager.updateKawarpSpeed(gradientSettings, dynamicMultipliers);
+  publishFullscreenState();
 };
 
 const handlePlaybackStateChange = (isPlaying: boolean): void => {
@@ -210,8 +228,11 @@ export const updateGradientSettings = async (incomingSettings: GradientSettings)
       }
     }
     pipManager.sync();
+    publishFullscreenState();
     return;
   }
+
+  publishFullscreenState();
 
   if (!settings.enabled) {
     return;
@@ -255,6 +276,7 @@ export const initializeSettings = async (): Promise<GradientSettings> => {
 
   audioAnalysis.setPlaybackStateCallback(handlePlaybackStateChange);
   await animatedArtManager.initialize(gradientSettings.enableAnimatedArt);
+  publishFullscreenState();
   return gradientSettings;
 };
 
