@@ -14,17 +14,21 @@ import * as storage from "./storage";
 
 let gradientSettings: GradientSettings;
 let dynamicMultipliers: DynamicMultipliers = { ...DEFAULT_DYNAMIC_MULTIPLIERS };
+let isPlaybackPaused = false;
+let lastPublishedMultipliers: DynamicMultipliers | null = null;
 
 const FULLSCREEN_STATE_EVENT = "bls:fullscreen-state";
 const FULLSCREEN_REQUEST_STATE_EVENT = "bls:fullscreen-request-state";
 
 const publishFullscreenState = (): void => {
   if (!gradientSettings) return;
+  lastPublishedMultipliers = { ...dynamicMultipliers };
   window.dispatchEvent(
     new CustomEvent(FULLSCREEN_STATE_EVENT, {
       detail: {
         settings: gradientSettings,
         multipliers: dynamicMultipliers,
+        isPaused: isPlaybackPaused,
       },
     })
   );
@@ -58,10 +62,22 @@ const getTargetSelectorFromPageType = (pageType: "player" | "homepage" | "search
 const handleBeatDetected = (multipliers: DynamicMultipliers): void => {
   dynamicMultipliers = { ...multipliers };
   kawarpManager.updateKawarpSpeed(gradientSettings, dynamicMultipliers);
-  publishFullscreenState();
+  if (
+    !lastPublishedMultipliers ||
+    lastPublishedMultipliers.isBeat !== dynamicMultipliers.isBeat ||
+    lastPublishedMultipliers.speedMultiplier !== dynamicMultipliers.speedMultiplier ||
+    lastPublishedMultipliers.scaleMultiplier !== dynamicMultipliers.scaleMultiplier
+  ) {
+    publishFullscreenState();
+  }
 };
 
 const handlePlaybackStateChange = (isPlaying: boolean): void => {
+  const nextPaused = !isPlaying;
+  if (isPlaybackPaused !== nextPaused) {
+    isPlaybackPaused = nextPaused;
+    publishFullscreenState();
+  }
   if (!gradientSettings.pauseOnInactive) return;
 
   logger.log("Playback state changed:", isPlaying ? "playing" : "paused");

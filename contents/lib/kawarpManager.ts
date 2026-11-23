@@ -346,10 +346,19 @@ const stopKawarpLoop = (state: KawarpState): void => {
   state.instance?.stop();
 };
 
+const HOST_SURFACE_DETACHED_ATTR = "data-video-surface-detached";
+let hostDetachedObserver: MutationObserver | null = null;
+
+const isHostSurfaceDetached = (doc: Document | null | undefined): boolean =>
+  doc?.documentElement?.getAttribute(HOST_SURFACE_DETACHED_ATTR) === "true";
+
 const startKawarpLoop = (state: KawarpState, location: string): void => {
   if (!state.instance) return;
   if (location === PIP_LOCATION && state.pipWindow) {
     startPipLoop(state, state.pipWindow);
+    return;
+  }
+  if (isHostSurfaceDetached(state.container?.ownerDocument ?? document)) {
     return;
   }
   state.instance.start();
@@ -360,11 +369,37 @@ const creationInProgress = new Set<string>();
 let lastKnownImageUrl: string | null = null;
 let videoWatcherId: number | null = null;
 
+const syncHostSurfaceDetached = (): void => {
+  const detached = isHostSurfaceDetached(document);
+  for (const [location, state] of kawarps) {
+    if (location === PIP_LOCATION || !state.instance) continue;
+    if (detached) {
+      stopKawarpLoop(state);
+      if (state.videoSource) stopFollowingVideo(state);
+    } else if (state.isVisible && !state.isPaused) {
+      startKawarpLoop(state, location);
+    }
+  }
+  if (!detached) {
+    syncVideoSources();
+  }
+};
+
+const ensureHostDetachedObserver = (): void => {
+  if (hostDetachedObserver || !document.documentElement) return;
+  hostDetachedObserver = new MutationObserver(syncHostSurfaceDetached);
+  hostDetachedObserver.observe(document.documentElement, {
+    attributes: true,
+    attributeFilter: [HOST_SURFACE_DETACHED_ATTR],
+  });
+};
+
 const canSampleForState = (state: KawarpState): boolean =>
   !!state.instance &&
   !!state.container?.isConnected &&
   state.isVisible &&
-  state.container.ownerDocument.visibilityState === "visible";
+  state.container.ownerDocument.visibilityState === "visible" &&
+  (state.pipWindow !== null || !isHostSurfaceDetached(state.container.ownerDocument));
 
 // Kawarp replaces every option on each loadVideo call, so the error handler must ride along each time.
 export const videoSourceOptions = (
@@ -912,6 +947,7 @@ export const createKawarp = async (
     }
   }
 
+  ensureHostDetachedObserver();
   startKawarpLoop(state, location);
   state.isTransitioning = false;
   processQueuedImage(state, location);
@@ -925,7 +961,7 @@ export const createKawarp = async (
       if (state.isVisible !== isVisible) {
         state.isVisible = isVisible;
         if (state.instance) {
-          if (isVisible) {
+          if (isVisible && !state.isPaused) {
             startKawarpLoop(state, location);
           } else {
             stopKawarpLoop(state);
@@ -1018,6 +1054,8 @@ export const destroyKawarp = (location?: string): void => {
     kawarps.delete(location);
     if (!Array.from(kawarps.values()).some(state => state.instance)) {
       stopVideoWatcher();
+      hostDetachedObserver?.disconnect();
+      hostDetachedObserver = null;
     }
   } else {
     logger.log("Destroying all kawarps");

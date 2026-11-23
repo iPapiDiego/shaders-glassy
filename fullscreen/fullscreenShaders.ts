@@ -14,6 +14,7 @@ import { videoMotion } from "../shared/utils/videoSettings";
 interface FullscreenShaderMessageDetail {
   settings?: GradientSettings;
   multipliers?: DynamicMultipliers;
+  isPaused?: boolean;
 }
 
 declare global {
@@ -27,6 +28,7 @@ const CONTAINER_ID = "better-lyrics-kawarp-player";
 const BACKDROP_ID = "better-lyrics-kawarp-backdrop-player";
 const STATE_EVENT = "bls:fullscreen-state";
 const MEDIA_EVENT = "bls:fullscreen-media";
+const VISIBILITY_EVENT = "bls:fullscreen-visibility";
 const KAWARP_CROSSFADE_EASING = "cubic-bezier(0.37, 0, 0.63, 1)";
 const SETTING_CHANGE_FILTER_TRANSITION_MS = 150;
 const VIDEO_WATCH_INTERVAL_MS = 100;
@@ -39,6 +41,17 @@ const SCALE_LERP_DOWN = 0.12;
 const SCALE_THRESHOLD = 0.001;
 const ZOOM_LERP_MIN = 0.01;
 const ZOOM_LERP_MAX = 1;
+
+const settingsEqual = (a: GradientSettings, b: GradientSettings): boolean =>
+  (Object.keys(b) as (keyof GradientSettings)[]).every((key) => a[key] === b[key]);
+
+const videoSettingsEqual = (a: GradientSettings, b: GradientSettings): boolean =>
+  a.videoSampleWidth === b.videoSampleWidth &&
+  a.videoSampleHeight === b.videoSampleHeight &&
+  a.videoDownsampleFactor === b.videoDownsampleFactor &&
+  a.videoFrameRate === b.videoFrameRate &&
+  a.perfCapVideoFrameRate === b.perfCapVideoFrameRate &&
+  a.videoColorResponse === b.videoColorResponse;
 
 const LAYER_STYLE =
   "position:absolute;top:-122px;left:-240px;width:calc(100% + 240px);height:calc(100% + 205px);pointer-events:none;";
@@ -115,6 +128,8 @@ function installFullscreenShaders(): void {
     ...DEFAULT_DYNAMIC_MULTIPLIERS,
     ...(window.__blsLastState?.multipliers ?? {}),
   };
+  let playbackPaused = window.__blsLastState?.isPaused === true;
+  let windowVisible = document.visibilityState === "visible";
 
   let instance: Kawarp | null = null;
   let container: HTMLDivElement | null = null;
@@ -134,6 +149,7 @@ function installFullscreenShaders(): void {
   let videoSource: HTMLVideoElement | null = null;
   let videoUnavailableSince: number | null = null;
   let failedVideoSrc: string | null = null;
+  let failedVideoStream: MediaProvider | null = null;
   let brightnessSampledAt = 0;
   let brightnessSampledTime = -1;
   let brightnessSampledSrc: string | null = null;
@@ -142,9 +158,46 @@ function installFullscreenShaders(): void {
   let lastAppliedTransition: string | null = null;
   let lastAppliedFilter: string | null = null;
   let lastAppliedBrightness: number | null = null;
+  let isLoopRunning = false;
   let disposed = false;
 
   const isVideoMode = (): boolean => isVideoActive && settings.videoEnabled;
+  const isEffectivelyPaused = (): boolean => !windowVisible || (settings.pauseOnInactive && playbackPaused);
+
+  const syncLoopRunning = (): void => {
+    if (!instance || disposed) {
+      isLoopRunning = false;
+      return;
+    }
+    const shouldRun = !isEffectivelyPaused();
+    if (shouldRun && !isLoopRunning) {
+      instance.start();
+      isLoopRunning = true;
+    } else if (!shouldRun && isLoopRunning) {
+      instance.stop();
+      isLoopRunning = false;
+      if (scaleAnimationId !== null) {
+        cancelAnimationFrame(scaleAnimationId);
+        scaleAnimationId = null;
+      }
+    }
+  };
+
+  const syncVideoWatcher = (): void => {
+    if (!instance || disposed || !windowVisible) {
+      if (videoWatcherId !== null) {
+        clearInterval(videoWatcherId);
+        videoWatcherId = null;
+      }
+      if (!windowVisible && videoSource) {
+        stopFollowingVideo();
+      }
+      return;
+    }
+    if (videoWatcherId === null) {
+      videoWatcherId = window.setInterval(syncVideoSource, VIDEO_WATCH_INTERVAL_MS);
+    }
+  };
 
   const outputDithering = (requested: number): number => {
     const reduction = isVideoMode() ? settings.videoHdrDitheringScale : 1;
@@ -229,6 +282,16 @@ function installFullscreenShaders(): void {
     scaleAnimationId = requestAnimationFrame(animateScale);
   };
 
+  const applyMotionOnly = (): void => {
+    if (!instance) return;
+    const motion = computeMotion();
+    instance.animationSpeed = isEffectivelyPaused() ? 0 : motion.speed;
+    targetScale = motion.scale;
+    if (!isEffectivelyPaused() && scaleAnimationId === null) {
+      scaleAnimationId = requestAnimationFrame(animateScale);
+    }
+  };
+
   const applyModeOptions = (updateOpacity = true): void => {
     if (!instance) return;
     const video = isVideoMode();
@@ -236,13 +299,15 @@ function installFullscreenShaders(): void {
     instance.setOptions({
       warpIntensity: video ? settings.videoWarpIntensity : settings.kawarpWarpIntensity,
       blurPasses: video ? settings.videoBlurPasses : settings.kawarpBlurPasses,
-      animationSpeed: motion.speed,
+      animationSpeed: isEffectivelyPaused() ? 0 : motion.speed,
       transitionDuration: settings.kawarpTransitionDuration,
       saturation: video ? settings.videoSaturation : settings.kawarpSaturation,
       dithering: outputDithering(video ? settings.videoDithering : settings.kawarpDithering),
     });
     targetScale = motion.scale;
-    if (scaleAnimationId === null) scaleAnimationId = requestAnimationFrame(animateScale);
+    if (!isEffectivelyPaused() && scaleAnimationId === null) {
+      scaleAnimationId = requestAnimationFrame(animateScale);
+    }
     if (updateOpacity && container && container.style.opacity !== "0") {
       container.style.opacity = String(video ? settings.videoOpacity : settings.kawarpOpacity);
     }
@@ -254,6 +319,9 @@ function installFullscreenShaders(): void {
     if (instance !== target || isVideoActive || disposed) return;
     highlightLuminance = nextLuminance;
     applyBrightness();
+    if (!isLoopRunning) {
+      target.renderFrame();
+    }
   };
 
   const processQueuedImage = (): void => {
@@ -317,7 +385,11 @@ function installFullscreenShaders(): void {
         : settings.videoFrameRate,
     smoothing: settings.videoColorResponse,
     onError: () => {
-      failedVideoSrc = video.currentSrc || video.getAttribute("src") || "";
+      if (video.srcObject) {
+        failedVideoStream = video.srcObject;
+      } else {
+        failedVideoSrc = video.currentSrc || video.getAttribute("src") || "";
+      }
       if (videoSource === video) videoSource = null;
     },
   });
@@ -377,14 +449,15 @@ function installFullscreenShaders(): void {
       if (isVideoActive) leaveVideoMode();
       return;
     }
-    if (document.visibilityState !== "visible") {
+    if (!windowVisible || document.visibilityState !== "visible") {
       if (videoSource) stopFollowingVideo();
       return;
     }
     const candidate = findFullscreenPlayableVideo();
     const candidateSrc = candidate ? candidate.currentSrc || candidate.getAttribute("src") || "" : "";
-    const playable =
-      candidate && candidateSrc && failedVideoSrc && candidateSrc === failedVideoSrc ? null : candidate;
+    const isFailedStream = Boolean(candidate?.srcObject && failedVideoStream && candidate.srcObject === failedVideoStream);
+    const isFailedUrl = Boolean(candidate && !candidate.srcObject && candidateSrc && failedVideoSrc && candidateSrc === failedVideoSrc);
+    const playable = isFailedStream || isFailedUrl ? null : candidate;
     const now = performance.now();
 
     if (playable) {
@@ -395,7 +468,11 @@ function installFullscreenShaders(): void {
           instance.loadVideo(playable, videoSourceOptions(playable));
         } catch {
           stopFollowingVideo();
-          failedVideoSrc = candidateSrc;
+          if (playable.srcObject) {
+            failedVideoStream = playable.srcObject;
+          } else {
+            failedVideoSrc = candidateSrc;
+          }
           return;
         }
         if (videoSource !== playable) return;
@@ -444,12 +521,14 @@ function installFullscreenShaders(): void {
     isVideoActive = false;
     videoSource = null;
     videoUnavailableSince = null;
+    failedVideoStream = null;
     isTransitioning = false;
     pendingImageUrl = null;
     highlightLuminance = null;
     lastAppliedTransition = null;
     lastAppliedFilter = null;
     lastAppliedBrightness = null;
+    isLoopRunning = false;
     try {
       instance?.unloadVideo();
       instance?.dispose();
@@ -495,13 +574,14 @@ function installFullscreenShaders(): void {
       highPrecisionOutput: hasHdrDisplay(canvas),
       warpIntensity: settings.kawarpWarpIntensity,
       blurPasses: settings.kawarpBlurPasses,
-      animationSpeed: motion.speed,
+      animationSpeed: isEffectivelyPaused() ? 0 : motion.speed,
       transitionDuration: settings.kawarpTransitionDuration,
       saturation: settings.kawarpSaturation,
       dithering: outputDithering(settings.kawarpDithering),
       scale: 1,
     });
-    instance.start();
+    isLoopRunning = false;
+    syncLoopRunning();
 
     const initialArtwork = readArtworkUrl() ?? currentImageUrl;
     if (initialArtwork) {
@@ -531,22 +611,48 @@ function installFullscreenShaders(): void {
     mediaObserver.observe(host, {
       attributes: true,
       attributeFilter: ["video-mode"],
-      subtree: true,
-      childList: true,
     });
 
-    videoWatcherId = window.setInterval(syncVideoSource, VIDEO_WATCH_INTERVAL_MS);
+    syncVideoWatcher();
     syncVideoSource();
   };
+
+  const applyVisibilityChange = (visible: boolean): void => {
+    if (windowVisible === visible) return;
+    windowVisible = visible;
+    syncLoopRunning();
+    syncVideoWatcher();
+    if (visible) {
+      applyMotionOnly();
+      syncVideoSource();
+    }
+  };
+
+  window.addEventListener(VISIBILITY_EVENT, (event) => {
+    const detail = (event as CustomEvent<{ visible?: boolean } | undefined>).detail;
+    if (typeof detail?.visible === "boolean") {
+      applyVisibilityChange(detail.visible);
+    }
+  });
+
+  document.addEventListener("visibilitychange", () => {
+    applyVisibilityChange(document.visibilityState === "visible");
+  });
 
   window.addEventListener(STATE_EVENT, (event) => {
     const detail = (event as CustomEvent<FullscreenShaderMessageDetail | undefined>).detail;
     if (!detail) return;
+    const prevSettings = settings;
+    const prevMultipliers = multipliers;
+    const prevPaused = playbackPaused;
     if (detail.settings) {
       settings = { ...DEFAULT_GRADIENT_SETTINGS, ...detail.settings };
     }
     if (detail.multipliers) {
       multipliers = { ...DEFAULT_DYNAMIC_MULTIPLIERS, ...detail.multipliers };
+    }
+    if (typeof detail.isPaused === "boolean") {
+      playbackPaused = detail.isPaused;
     }
     if (!settings.enabled) {
       destroyMount();
@@ -556,12 +662,28 @@ function installFullscreenShaders(): void {
       ensureMount();
       return;
     }
-    applyModeOptions();
-    if (videoSource) {
-      instance.loadVideo(videoSource, videoSourceOptions(videoSource));
+
+    const didSettingsChange = !settingsEqual(prevSettings, settings);
+    const didMultipliersChange =
+      prevMultipliers.isBeat !== multipliers.isBeat ||
+      prevMultipliers.speedMultiplier !== multipliers.speedMultiplier ||
+      prevMultipliers.scaleMultiplier !== multipliers.scaleMultiplier;
+    const didPauseChange = prevPaused !== playbackPaused || prevSettings.pauseOnInactive !== settings.pauseOnInactive;
+
+    if (didPauseChange) {
+      syncLoopRunning();
     }
-    syncVideoSource();
-    applyBrightness(SETTING_CHANGE_FILTER_TRANSITION_MS);
+
+    if (didSettingsChange) {
+      applyModeOptions();
+      if (videoSource && !videoSettingsEqual(prevSettings, settings)) {
+        instance.loadVideo(videoSource, videoSourceOptions(videoSource));
+      }
+      syncVideoSource();
+      applyBrightness(SETTING_CHANGE_FILTER_TRANSITION_MS);
+    } else if (didMultipliersChange || didPauseChange) {
+      applyMotionOnly();
+    }
   });
 
   window.addEventListener(MEDIA_EVENT, (event) => {
