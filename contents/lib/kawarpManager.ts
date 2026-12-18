@@ -13,7 +13,12 @@ import {
 } from "@/shared/constants/mediaElements";
 import { logger } from "@/shared/utils/logger";
 import { pageFetch } from "@/shared/utils/pageFetch";
-import { videoMotion } from "@/shared/utils/videoSettings";
+import {
+  hasFiniteFrameRateCap,
+  MAX_RENDER_FPS,
+  shouldRenderFrameAt,
+  videoMotion,
+} from "@/shared/utils/videoSettings";
 import Kawarp, { type KawarpVideoOptions } from "@kawarp/core";
 import { isAdPlaying } from "./adState";
 import { brightnessForHighlight, measureArtworkHighlight, measureHighlightLuminance } from "./artworkBrightness";
@@ -108,8 +113,7 @@ const SPEED_THRESHOLD = 0.001;
 
 export const PIP_LOCATION = "pip";
 
-// Upper bound for the main Kawarp render loop (frames per second). Lower it to 30 for the A/B.
-export const MAX_RENDER_FPS = 60;
+export { MAX_RENDER_FPS, shouldRenderFrameAt };
 // Opt-in: freeze the main loop while playback is paused and resume on play.
 export const PAUSE_WHEN_PLAYBACK_PAUSED = false;
 
@@ -127,21 +131,6 @@ const ZOOM_LERP_MAX = 1;
 const VIDEO_BRIGHTNESS_DEADBAND = 0.01;
 export const OPTIMIZED_VIDEO_BRIGHTNESS_INTERVAL_MS = 400;
 export const OPTIMIZED_VIDEO_SAMPLE_FPS = 24;
-
-/**
- * Small allowance for vsync timestamp jitter so a 60 fps cap on a 60 Hz display
- * does not drop every other frame, while a 30 fps cap on a 60/120 Hz display
- * still renders at most once per two vsync intervals.
- */
-const FRAME_INTERVAL_SLACK = 0.9;
-
-/** True when a frame is due for a loop capped at `maxFps` frames per second. */
-export const shouldRenderFrameAt = (now: number, lastRenderAt: number, maxFps: number): boolean => {
-  if (!Number.isFinite(maxFps) || maxFps <= 0) return true;
-  if (!Number.isFinite(lastRenderAt)) return true;
-  const interval = 1000 / maxFps;
-  return now - lastRenderAt >= interval * FRAME_INTERVAL_SLACK;
-};
 
 export interface RenderLoopSignals {
   /** Whether the canvas intersects the viewport (IntersectionObserver). */
@@ -382,12 +371,15 @@ const startPipLoop = (state: KawarpState, pipWindow: Window): void => {
 
   if (state.pipAnimationId !== null) pipWindow.cancelAnimationFrame(state.pipAnimationId);
 
-  const tick = (): void => {
+  const tick = (now: number): void => {
     if (!state.instance || state.pipWindow !== pipWindow || state.isPaused) {
       state.pipAnimationId = null;
       return;
     }
-    state.instance.renderFrame();
+    if (shouldRenderFrameAt(now, state.lastRenderAt, MAX_RENDER_FPS)) {
+      state.lastRenderAt = now;
+      state.instance.renderFrame();
+    }
     state.pipAnimationId = pipWindow.requestAnimationFrame(tick);
   };
 
@@ -409,8 +401,8 @@ const stopKawarpLoop = (state: KawarpState): void => {
 
 const startMainKawarpLoop = (state: KawarpState): void => {
   if (!state.instance) return;
-  if (MAX_RENDER_FPS >= 60) {
-    // Default: keep @kawarp/core's native rAF loop untouched.
+  if (!hasFiniteFrameRateCap(MAX_RENDER_FPS)) {
+    // No valid fps cap: keep @kawarp/core's native rAF loop untouched.
     state.instance.start();
     return;
   }

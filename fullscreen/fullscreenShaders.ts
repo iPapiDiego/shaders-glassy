@@ -9,7 +9,12 @@ import {
   type DynamicMultipliers,
   type GradientSettings,
 } from "../shared/constants/gradientSettings";
-import { videoMotion } from "../shared/utils/videoSettings";
+import {
+  hasFiniteFrameRateCap,
+  MAX_RENDER_FPS,
+  shouldRenderFrameAt,
+  videoMotion,
+} from "../shared/utils/videoSettings";
 
 interface FullscreenShaderMessageDetail {
   settings?: GradientSettings;
@@ -159,10 +164,51 @@ function installFullscreenShaders(): void {
   let lastAppliedFilter: string | null = null;
   let lastAppliedBrightness: number | null = null;
   let isLoopRunning = false;
+  let renderAnimationId: number | null = null;
+  let lastRenderAt = Number.NEGATIVE_INFINITY;
   let disposed = false;
+
+  interface KawarpLoopInternals {
+    animationId: number | null;
+  }
 
   const isVideoMode = (): boolean => isVideoActive && settings.videoEnabled;
   const isEffectivelyPaused = (): boolean => !windowVisible || (settings.pauseOnInactive && playbackPaused);
+
+  const startRenderLoop = (): void => {
+    if (!instance) return;
+    if (!hasFiniteFrameRateCap(MAX_RENDER_FPS)) {
+      instance.start();
+      return;
+    }
+    // start() primes timing and video-frame callbacks; cancel only its rAF and drive renderFrame at the cap.
+    instance.start();
+    const internals = instance as unknown as KawarpLoopInternals;
+    if (internals.animationId !== null) {
+      cancelAnimationFrame(internals.animationId);
+      internals.animationId = null;
+    }
+    if (renderAnimationId !== null) return;
+    const tick = (now: number): void => {
+      renderAnimationId = null;
+      if (!instance || disposed || !isLoopRunning) return;
+      if (shouldRenderFrameAt(now, lastRenderAt, MAX_RENDER_FPS)) {
+        lastRenderAt = now;
+        instance.renderFrame();
+      }
+      renderAnimationId = requestAnimationFrame(tick);
+    };
+    renderAnimationId = requestAnimationFrame(tick);
+  };
+
+  const stopRenderLoop = (): void => {
+    if (renderAnimationId !== null) {
+      cancelAnimationFrame(renderAnimationId);
+      renderAnimationId = null;
+    }
+    lastRenderAt = Number.NEGATIVE_INFINITY;
+    instance?.stop();
+  };
 
   const syncLoopRunning = (): void => {
     if (!instance || disposed) {
@@ -171,11 +217,11 @@ function installFullscreenShaders(): void {
     }
     const shouldRun = !isEffectivelyPaused();
     if (shouldRun && !isLoopRunning) {
-      instance.start();
       isLoopRunning = true;
+      startRenderLoop();
     } else if (!shouldRun && isLoopRunning) {
-      instance.stop();
       isLoopRunning = false;
+      stopRenderLoop();
       if (scaleAnimationId !== null) {
         cancelAnimationFrame(scaleAnimationId);
         scaleAnimationId = null;
@@ -516,6 +562,11 @@ function installFullscreenShaders(): void {
       cancelAnimationFrame(scaleAnimationId);
       scaleAnimationId = null;
     }
+    if (renderAnimationId !== null) {
+      cancelAnimationFrame(renderAnimationId);
+      renderAnimationId = null;
+    }
+    lastRenderAt = Number.NEGATIVE_INFINITY;
     mediaObserver?.disconnect();
     mediaObserver = null;
     isVideoActive = false;

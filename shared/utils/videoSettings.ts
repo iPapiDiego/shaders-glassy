@@ -1,5 +1,25 @@
 import type { DynamicMultipliers, GradientSettings } from "../constants/gradientSettings";
 
+// Upper bound for Kawarp render loops (frames per second). Lower it to 30 for the A/B.
+export const MAX_RENDER_FPS = 60;
+
+/**
+ * Small allowance for vsync timestamp jitter so a 60 fps cap on a 60 Hz display
+ * does not drop every other frame, while a 30 fps cap on a 60/120 Hz display
+ * still renders at most once per two vsync intervals.
+ */
+const FRAME_INTERVAL_SLACK = 0.9;
+
+export const hasFiniteFrameRateCap = (maxFps: number): boolean => Number.isFinite(maxFps) && maxFps > 0;
+
+/** True when a frame is due for a loop capped at `maxFps` frames per second. */
+export const shouldRenderFrameAt = (now: number, lastRenderAt: number, maxFps: number): boolean => {
+  if (!hasFiniteFrameRateCap(maxFps)) return true;
+  if (!Number.isFinite(lastRenderAt)) return true;
+  const interval = 1000 / maxFps;
+  return now - lastRenderAt >= interval * FRAME_INTERVAL_SLACK;
+};
+
 export const videoMotion = (settings: GradientSettings, multipliers: DynamicMultipliers) => {
   const beat = settings.audioResponsive && settings.videoAudioResponsive && multipliers.isBeat;
   return {
