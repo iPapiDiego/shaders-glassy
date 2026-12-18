@@ -107,7 +107,10 @@ export const PIP_LOCATION = "pip";
 // Matches the cosine blend @kawarp/core uses for image crossfades.
 const KAWARP_CROSSFADE_EASING = "cubic-bezier(0.37, 0, 0.63, 1)";
 const SETTING_CHANGE_FILTER_TRANSITION_MS = 150;
-const VIDEO_WATCH_INTERVAL_MS = 100;
+export const VIDEO_WATCH_FALLBACK_MS = 500;
+// Video events cover source/availability changes; the fallback interval catches missed states.
+const VIDEO_WATCH_MEDIA_EVENTS = ["loadedmetadata", "emptied", "loadstart", "peard:src-changed"] as const;
+const VIDEO_WATCH_NAVIGATION_EVENTS = ["yt-navigate-finish", "popstate"] as const;
 // Buffering and source swaps briefly report no video; keep the last frame instead of flashing artwork.
 const VIDEO_UNAVAILABLE_GRACE_MS = 1500;
 const ZOOM_LERP_MIN = 0.01;
@@ -652,14 +655,41 @@ const syncVideoSources = (): void => {
   }
 };
 
+const handleVideoWatchEvent = (): void => {
+  syncVideoSources();
+};
+
+const attachVideoWatcherListeners = (): void => {
+  for (const eventName of VIDEO_WATCH_MEDIA_EVENTS) {
+    document.addEventListener(eventName, handleVideoWatchEvent, true);
+  }
+  for (const eventName of VIDEO_WATCH_NAVIGATION_EVENTS) {
+    const target: EventTarget = eventName === "popstate" ? window : document;
+    target.addEventListener(eventName, handleVideoWatchEvent);
+  }
+};
+
+const detachVideoWatcherListeners = (): void => {
+  for (const eventName of VIDEO_WATCH_MEDIA_EVENTS) {
+    document.removeEventListener(eventName, handleVideoWatchEvent, true);
+  }
+  for (const eventName of VIDEO_WATCH_NAVIGATION_EVENTS) {
+    const target: EventTarget = eventName === "popstate" ? window : document;
+    target.removeEventListener(eventName, handleVideoWatchEvent);
+  }
+};
+
 const startVideoWatcher = (): void => {
   if (videoWatcherId !== null) return;
-  videoWatcherId = window.setInterval(syncVideoSources, VIDEO_WATCH_INTERVAL_MS);
+  attachVideoWatcherListeners();
+  // Fallback only: video/navigation events trigger syncVideoSources immediately.
+  videoWatcherId = window.setInterval(syncVideoSources, VIDEO_WATCH_FALLBACK_MS);
   syncVideoSources();
 };
 
 const stopVideoWatcher = (): void => {
   if (videoWatcherId === null) return;
+  detachVideoWatcherListeners();
   window.clearInterval(videoWatcherId);
   videoWatcherId = null;
   resetVideoLookupCache();
