@@ -64,6 +64,7 @@ const initializeApp = async (): Promise<void> => {
     gradientController.startAudioIfEnabled();
 
     navigationManager.initialize(gradientController.checkAndUpdateGradient);
+    navigationManager.setVisibilityChangeCallback(kawarpManager.syncRenderVisibility);
 
     pipManager.initialize({
       getSettings: gradientController.getSettings,

@@ -78,6 +78,7 @@ const handlePlaybackStateChange = (isPlaying: boolean): void => {
     isPlaybackPaused = nextPaused;
     publishFullscreenState();
   }
+  kawarpManager.setPlaybackPaused(nextPaused);
   if (!gradientSettings.pauseOnInactive) return;
 
   logger.log("Playback state changed:", isPlaying ? "playing" : "paused");
@@ -137,6 +138,8 @@ export const checkAndUpdateGradient = async (): Promise<void> => {
     logger.log("Effects disabled - skipping gradient update");
     return;
   }
+
+  kawarpManager.setPlaybackPaused(!audioAnalysis.isPlaying());
 
   const pageType = getCurrentPageType();
   const hasPlayerEffect = kawarpManager.hasKawarp("player");
@@ -291,6 +294,7 @@ export const initializeSettings = async (): Promise<GradientSettings> => {
   kawarpManager.setFastDomLookupEnabled(gradientSettings.perfFastDomLookup);
 
   audioAnalysis.setPlaybackStateCallback(handlePlaybackStateChange);
+  kawarpManager.setPlaybackPaused(!audioAnalysis.isPlaying());
   await animatedArtManager.initialize(gradientSettings.enableAnimatedArt);
   publishFullscreenState();
   return gradientSettings;

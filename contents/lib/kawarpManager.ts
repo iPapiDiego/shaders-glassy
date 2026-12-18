@@ -110,6 +110,8 @@ export const PIP_LOCATION = "pip";
 
 // Upper bound for the main Kawarp render loop (frames per second). Lower it to 30 for the A/B.
 export const MAX_RENDER_FPS = 60;
+// Opt-in: freeze the main loop while playback is paused and resume on play.
+export const PAUSE_WHEN_PLAYBACK_PAUSED = false;
 
 // Matches the cosine blend @kawarp/core uses for image crossfades.
 const KAWARP_CROSSFADE_EASING = "cubic-bezier(0.37, 0, 0.63, 1)";
@@ -140,6 +142,35 @@ export const shouldRenderFrameAt = (now: number, lastRenderAt: number, maxFps: n
   const interval = 1000 / maxFps;
   return now - lastRenderAt >= interval * FRAME_INTERVAL_SLACK;
 };
+
+export interface RenderLoopSignals {
+  /** Whether the canvas intersects the viewport (IntersectionObserver). */
+  isIntersecting: boolean;
+  /** `data-video-surface-detached` on <html>, set by the host when minimized/hidden. */
+  hostSurfaceDetached: boolean;
+  /** Current document visibility, refreshed by navigationManager's visibility poll. */
+  documentVisible: boolean;
+  /** Explicit pause (pauseOnInactive / pauseKawarp). */
+  userPaused: boolean;
+  /** Whether playback is paused (only consulted when pauseWhenPlaybackPaused is true). */
+  playbackPaused: boolean;
+  pauseWhenPlaybackPaused: boolean;
+}
+
+/** Single decision for whether the main Kawarp loop should be running. */
+export const shouldRunRenderLoop = ({
+  isIntersecting,
+  hostSurfaceDetached,
+  documentVisible,
+  userPaused,
+  playbackPaused,
+  pauseWhenPlaybackPaused,
+}: RenderLoopSignals): boolean =>
+  isIntersecting &&
+  !hostSurfaceDetached &&
+  documentVisible &&
+  !userPaused &&
+  (!pauseWhenPlaybackPaused || !playbackPaused);
 
 const isVideoMode = (state: KawarpState): boolean => state.videoMode && !!state.lastSettings?.videoEnabled;
 const hasHdrDisplay = (canvas: HTMLCanvasElement): boolean =>
@@ -411,16 +442,40 @@ let hostDetachedObserver: MutationObserver | null = null;
 const isHostSurfaceDetached = (doc: Document | null | undefined): boolean =>
   doc?.documentElement?.getAttribute(HOST_SURFACE_DETACHED_ATTR) === "true";
 
+const isDocumentVisible = (doc: Document | null | undefined): boolean =>
+  (doc?.visibilityState ?? "visible") === "visible";
+
+let playbackPaused = false;
+
+const shouldRunLoopForState = (state: KawarpState): boolean => {
+  const doc = state.container?.ownerDocument ?? document;
+  return shouldRunRenderLoop({
+    isIntersecting: state.isVisible,
+    hostSurfaceDetached: isHostSurfaceDetached(doc),
+    documentVisible: isDocumentVisible(doc),
+    userPaused: state.isPaused,
+    playbackPaused,
+    pauseWhenPlaybackPaused: PAUSE_WHEN_PLAYBACK_PAUSED,
+  });
+};
+
 const startKawarpLoop = (state: KawarpState, location: string): void => {
   if (!state.instance) return;
   if (location === PIP_LOCATION && state.pipWindow) {
     startPipLoop(state, state.pipWindow);
     return;
   }
-  if (isHostSurfaceDetached(state.container?.ownerDocument ?? document)) {
-    return;
-  }
+  if (!shouldRunLoopForState(state)) return;
   startMainKawarpLoop(state);
+};
+
+const syncKawarpLoop = (state: KawarpState, location: string): void => {
+  if (!state.instance || (location === PIP_LOCATION && state.pipWindow)) return;
+  if (shouldRunLoopForState(state)) {
+    startKawarpLoop(state, location);
+  } else {
+    stopKawarpLoop(state);
+  }
 };
 
 const kawarps = new Map<string, KawarpState>();
@@ -435,12 +490,32 @@ const syncHostSurfaceDetached = (): void => {
     if (detached) {
       stopKawarpLoop(state);
       if (state.videoSource) stopFollowingVideo(state);
-    } else if (state.isVisible && !state.isPaused) {
-      startKawarpLoop(state, location);
+    } else {
+      syncKawarpLoop(state, location);
     }
   }
   if (!detached) {
     syncVideoSources();
+  }
+};
+
+/** Re-evaluate main loops after navigationManager's visibility poll reports a change. */
+export const syncRenderVisibility = (): void => {
+  for (const [location, state] of kawarps) {
+    if (location === PIP_LOCATION || !state.instance) continue;
+    syncKawarpLoop(state, location);
+  }
+  syncVideoSources();
+};
+
+/** Update playback pause state; only affects the main loop when PAUSE_WHEN_PLAYBACK_PAUSED is true. */
+export const setPlaybackPaused = (paused: boolean): void => {
+  if (playbackPaused === paused) return;
+  playbackPaused = paused;
+  if (!PAUSE_WHEN_PLAYBACK_PAUSED) return;
+  for (const [location, state] of kawarps) {
+    if (location === PIP_LOCATION || !state.instance) continue;
+    syncKawarpLoop(state, location);
   }
 };
 
@@ -1034,7 +1109,7 @@ export const createKawarp = async (
   }
 
   ensureHostDetachedObserver();
-  startKawarpLoop(state, location);
+  syncKawarpLoop(state, location);
   state.isTransitioning = false;
   processQueuedImage(state, location);
   startVideoWatcher();
@@ -1047,11 +1122,7 @@ export const createKawarp = async (
       if (state.isVisible !== isVisible) {
         state.isVisible = isVisible;
         if (state.instance) {
-          if (isVisible && !state.isPaused) {
-            startKawarpLoop(state, location);
-          } else {
-            stopKawarpLoop(state);
-          }
+          syncKawarpLoop(state, location);
         }
       }
     },
@@ -1355,7 +1426,7 @@ export const resumeKawarp = (location?: string): void => {
     if (!state.instance || !state.isVisible || !state.isPaused) return;
 
     state.isPaused = false;
-    startKawarpLoop(state, loc);
+    syncKawarpLoop(state, loc);
 
     const settings = state.lastSettings ?? DEFAULT_GRADIENT_SETTINGS;
     state.targetSpeed = modeMotion(state, settings, state.lastMultipliers ?? DEFAULT_DYNAMIC_MULTIPLIERS).speed;

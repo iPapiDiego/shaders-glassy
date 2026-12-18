@@ -20,9 +20,14 @@ let navigationRetryTimeoutId: NodeJS.Timeout | null = null;
 
 let debouncedUpdate: UpdateCallback | null = null;
 let onNavigationChange: NavigationCallback | null = null;
+let visibilityChangeCallback: ((visible: boolean) => void) | null = null;
 let visibilityPollInterval: NodeJS.Timeout | null = null;
 let lastVisibilityState: DocumentVisibilityState = "visible";
 let hiddenTimestamp = 0;
+
+export const setVisibilityChangeCallback = (callback: ((visible: boolean) => void) | null): void => {
+  visibilityChangeCallback = callback;
+};
 
 export const initialize = (updateCallback: UpdateCallback, navigationChangeCallback?: NavigationCallback): void => {
   let timeoutId: NodeJS.Timeout;
@@ -223,6 +228,7 @@ const setupVisibilityHandler = (): void => {
           logger.log(`Tab visible after ${Math.round(hiddenDuration / 1000)}s, skipping refresh`);
         }
       }
+      visibilityChangeCallback?.(currentState === "visible");
       lastVisibilityState = currentState;
     }
   }, POLL_INTERVAL);
@@ -280,4 +286,5 @@ export const cleanup = (): void => {
 
   debouncedUpdate = null;
   onNavigationChange = null;
+  visibilityChangeCallback = null;
 };
