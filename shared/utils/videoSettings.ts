@@ -4,6 +4,8 @@ import type { DynamicMultipliers, GradientSettings } from "../constants/gradient
 export const MAX_RENDER_FPS = 60;
 // Lower cap while playback is paused so the background keeps animating at half the cost.
 export const PAUSED_RENDER_FPS = 30;
+// Hidden window: release the background WebGL context after this long hidden.
+export const HIDDEN_RELEASE_MS = 30000;
 
 /**
  * Small allowance for vsync timestamp jitter so a 60 fps cap on a 60 Hz display

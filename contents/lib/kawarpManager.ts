@@ -16,6 +16,7 @@ import { pageFetch } from "@/shared/utils/pageFetch";
 import {
   effectiveRenderFps,
   hasFiniteFrameRateCap,
+  HIDDEN_RELEASE_MS,
   MAX_RENDER_FPS,
   PAUSED_RENDER_FPS,
   shouldRenderFrameAt,
@@ -64,6 +65,11 @@ interface KawarpState {
   lastAppliedFilter: string | null;
   lastAppliedBrightness: number | null;
   brightnessSampledSrc?: string | null;
+  hiddenReleaseTimerId: number | null;
+  contextReleased: boolean;
+  contextRecreating: boolean;
+  snapshotElement: HTMLElement | null;
+  stopWatchingPipVisibility: (() => void) | null;
 }
 
 const createEmptyState = (): KawarpState => ({
@@ -103,6 +109,11 @@ const createEmptyState = (): KawarpState => ({
   lastAppliedTransition: null,
   lastAppliedFilter: null,
   lastAppliedBrightness: null,
+  hiddenReleaseTimerId: null,
+  contextReleased: false,
+  contextRecreating: false,
+  snapshotElement: null,
+  stopWatchingPipVisibility: null,
 });
 
 const SCALE_LERP_UP = 0.5;
@@ -115,7 +126,7 @@ const SPEED_THRESHOLD = 0.001;
 
 export const PIP_LOCATION = "pip";
 
-export { effectiveRenderFps, MAX_RENDER_FPS, PAUSED_RENDER_FPS, shouldRenderFrameAt };
+export { effectiveRenderFps, HIDDEN_RELEASE_MS, MAX_RENDER_FPS, PAUSED_RENDER_FPS, shouldRenderFrameAt };
 // Opt-in: freeze the main loop while playback is paused and resume on play.
 // Playback pause still lowers the main loop cap to PAUSED_RENDER_FPS while this is false.
 export const PAUSE_WHEN_PLAYBACK_PAUSED = false;
@@ -442,6 +453,254 @@ const isHostSurfaceDetached = (doc: Document | null | undefined): boolean =>
 const isDocumentVisible = (doc: Document | null | undefined): boolean =>
   (doc?.visibilityState ?? "visible") === "visible";
 
+const isPipWindowHidden = (pipWindow: Window): boolean =>
+  (pipWindow.document?.visibilityState ?? "visible") !== "visible";
+
+const isHiddenForRelease = (state: KawarpState): boolean => {
+  if (state.pipWindow) return isPipWindowHidden(state.pipWindow);
+  const doc = state.container?.ownerDocument ?? document;
+  return !isDocumentVisible(doc) || isHostSurfaceDetached(doc) || !state.isVisible;
+};
+
+const clearHiddenReleaseTimer = (state: KawarpState): void => {
+  if (state.hiddenReleaseTimerId === null) return;
+  window.clearTimeout(state.hiddenReleaseTimerId);
+  state.hiddenReleaseTimerId = null;
+};
+
+const releaseWebGLContext = (canvas: HTMLCanvasElement | null): void => {
+  if (!canvas || typeof canvas.getContext !== "function") return;
+  try {
+    const gl = (canvas.getContext("webgl2") ?? canvas.getContext("webgl")) as
+      | WebGLRenderingContext
+      | WebGL2RenderingContext
+      | null;
+    gl?.getExtension("WEBGL_lose_context")?.loseContext();
+  } catch {
+    // The context may already be lost or the canvas detached.
+  }
+};
+
+const createFrameSnapshot = (state: KawarpState): HTMLElement | null => {
+  const canvas = state.canvas;
+  const container = state.container;
+  if (!canvas || !container) return null;
+  const doc = canvas.ownerDocument;
+  try {
+    const width = canvas.width;
+    const height = canvas.height;
+    if (width > 0 && height > 0 && typeof canvas.getContext === "function") {
+      const snapshot = doc.createElement("canvas");
+      snapshot.width = width;
+      snapshot.height = height;
+      snapshot.style.cssText = canvas.style.cssText || "width: 100%; height: 100%; display: block;";
+      const context = snapshot.getContext("2d");
+      if (context) {
+        context.drawImage(canvas, 0, 0);
+        return snapshot;
+      }
+    }
+  } catch (error) {
+    logger.error("Failed to capture the last hidden background frame:", error);
+  }
+  const artworkUrl = state.currentImageUrl ?? lastKnownImageUrl ?? getAlbumArtUrl();
+  if (artworkUrl) {
+    const img = doc.createElement("img");
+    img.src = artworkUrl;
+    img.alt = "";
+    img.draggable = false;
+    img.style.cssText = "width: 100%; height: 100%; object-fit: cover; display: block; pointer-events: none;";
+    return img;
+  }
+  return null;
+};
+
+const createInstanceForState = (
+  state: KawarpState,
+  canvas: HTMLCanvasElement,
+  settings: GradientSettings,
+  multipliers: DynamicMultipliers
+): Kawarp => {
+  const video = isVideoMode(state);
+  const motion = modeMotion(state, settings, multipliers);
+  return new Kawarp(canvas, {
+    highPrecisionInput: true,
+    highPrecisionOutput: hasHdrDisplay(canvas),
+    warpIntensity: video ? settings.videoWarpIntensity : settings.kawarpWarpIntensity,
+    blurPasses: video ? settings.videoBlurPasses : settings.kawarpBlurPasses,
+    animationSpeed: state.isPaused ? 0 : motion.speed,
+    transitionDuration: settings.kawarpTransitionDuration,
+    saturation: video ? settings.videoSaturation : settings.kawarpSaturation,
+    dithering: outputDithering(state, video ? settings.videoDithering : settings.kawarpDithering),
+    scale: state.currentScale,
+  });
+};
+
+const releaseHiddenContext = (state: KawarpState, location: string): void => {
+  const instance = state.instance;
+  if (!instance || state.contextReleased || !isHiddenForRelease(state)) return;
+  logger.log(`Releasing hidden Kawarp WebGL context for ${location}`);
+
+  stopKawarpLoop(state);
+  const canvas = state.canvas;
+  const snapshot = createFrameSnapshot(state);
+
+  state.stopWatchingOutput?.();
+  state.stopWatchingOutput = null;
+  if (state.transitionTimeoutId !== null) {
+    clearTimeout(state.transitionTimeoutId);
+    state.transitionTimeoutId = null;
+  }
+  if (state.scaleAnimationId !== null) {
+    cancelAnimationFrame(state.scaleAnimationId);
+    state.scaleAnimationId = null;
+  }
+  if (state.speedAnimationId !== null) {
+    cancelAnimationFrame(state.speedAnimationId);
+    state.speedAnimationId = null;
+  }
+  state.isTransitioning = false;
+
+  try {
+    instance.dispose();
+  } catch (error) {
+    logger.error("Kawarp dispose failed while releasing the hidden context:", error);
+  }
+  releaseWebGLContext(canvas);
+  state.videoSource = null;
+  state.videoUnavailableSince = null;
+
+  if (state.container) {
+    if (snapshot) {
+      if (canvas?.parentNode === state.container) state.container.replaceChild(snapshot, canvas);
+      else state.container.appendChild(snapshot);
+    } else if (canvas?.parentNode) {
+      canvas.parentNode.removeChild(canvas);
+    }
+  }
+  state.snapshotElement = snapshot;
+  state.instance = null;
+  state.canvas = null;
+  state.contextReleased = true;
+};
+
+const scheduleHiddenRelease = (state: KawarpState, location: string): void => {
+  if (!state.instance || state.contextReleased || state.hiddenReleaseTimerId !== null) return;
+  state.hiddenReleaseTimerId = window.setTimeout(() => {
+    state.hiddenReleaseTimerId = null;
+    if (!state.instance || state.contextReleased) return;
+    if (!isHiddenForRelease(state)) return;
+    releaseHiddenContext(state, location);
+  }, HIDDEN_RELEASE_MS);
+};
+
+const recreateHiddenContext = async (state: KawarpState, location: string): Promise<void> => {
+  if (!state.contextReleased || state.contextRecreating) return;
+  const settings = state.lastSettings;
+  const multipliers = state.lastMultipliers;
+  const container = state.container;
+  if (!settings || !multipliers || !container) return;
+
+  state.contextRecreating = true;
+  let instance: Kawarp | null = null;
+  let canvas: HTMLCanvasElement | null = null;
+  try {
+    let imageUrl = state.pendingImageUrl ?? state.currentImageUrl;
+    if (!imageUrl) {
+      const albumArtUrl = getAlbumArtUrl();
+      if (albumArtUrl) imageUrl = await resolveImageUrl(albumArtUrl);
+    }
+    if (!state.contextReleased || state.container !== container) return;
+
+    canvas = container.ownerDocument.createElement("canvas");
+    canvas.style.cssText = "width: 100%; height: 100%; display: block;";
+    instance = createInstanceForState(state, canvas, settings, multipliers);
+    state.instance = instance;
+    state.canvas = canvas;
+    const motion = modeMotion(state, settings, multipliers);
+    state.currentSpeed = state.isPaused ? 0 : motion.speed;
+    state.targetSpeed = state.currentSpeed;
+    watchOutputDisplay(state);
+
+    if (imageUrl) {
+      try {
+        await loadArtwork(state, instance, imageUrl);
+      } catch (error) {
+        logger.error("Failed to reload artwork after hidden release:", error);
+      }
+    }
+    if (state.instance !== instance || state.container !== container || !state.contextReleased) return;
+
+    if (imageUrl) {
+      state.currentImageUrl = imageUrl;
+      lastKnownImageUrl = imageUrl;
+      if (state.pendingImageUrl === imageUrl) state.pendingImageUrl = null;
+    }
+    try {
+      instance.renderFrame();
+    } catch (error) {
+      logger.error("Failed to render the reloaded Kawarp frame:", error);
+    }
+
+    const snapshot = state.snapshotElement;
+    if (snapshot && snapshot.parentNode === container) container.replaceChild(canvas, snapshot);
+    else container.appendChild(canvas);
+    state.snapshotElement = null;
+    state.contextReleased = false;
+    state.contextRecreating = false;
+
+    applyModeSettings(state);
+    processQueuedImage(state, location);
+    syncVideoSources();
+    if (location === PIP_LOCATION && state.pipWindow) syncPipLoop(state, state.pipWindow);
+    else syncKawarpLoop(state, location);
+  } catch (error) {
+    logger.error("Failed to recreate Kawarp context after hidden release:", error);
+    if (instance && state.instance === instance) {
+      try {
+        instance.dispose();
+      } catch {
+        // Best effort cleanup of the failed recreation.
+      }
+      releaseWebGLContext(canvas);
+      state.instance = null;
+      state.canvas = null;
+      state.stopWatchingOutput?.();
+      state.stopWatchingOutput = null;
+    }
+  } finally {
+    state.contextRecreating = false;
+  }
+};
+
+const syncPipLoop = (state: KawarpState, pipWindow: Window): void => {
+  if (!state.instance && !state.contextReleased) return;
+  state.pipWindow = pipWindow;
+  if (isPipWindowHidden(pipWindow)) {
+    stopKawarpLoop(state);
+    if (state.instance) scheduleHiddenRelease(state, PIP_LOCATION);
+    return;
+  }
+  clearHiddenReleaseTimer(state);
+  if (state.contextReleased) {
+    void recreateHiddenContext(state, PIP_LOCATION);
+    return;
+  }
+  if (!state.instance) return;
+  if (state.isPaused) {
+    stopKawarpLoop(state);
+    return;
+  }
+  if (state.pipAnimationId === null) startPipLoop(state, pipWindow);
+};
+
+const attachPipVisibilityListener = (state: KawarpState, pipWindow: Window): void => {
+  state.stopWatchingPipVisibility?.();
+  const handler = () => syncPipLoop(state, pipWindow);
+  pipWindow.document.addEventListener("visibilitychange", handler);
+  state.stopWatchingPipVisibility = () => pipWindow.document.removeEventListener("visibilitychange", handler);
+};
+
 let playbackPaused = false;
 
 const shouldRunLoopForState = (state: KawarpState): boolean => {
@@ -467,7 +726,22 @@ const startKawarpLoop = (state: KawarpState, location: string): void => {
 };
 
 const syncKawarpLoop = (state: KawarpState, location: string): void => {
-  if (!state.instance || (location === PIP_LOCATION && state.pipWindow)) return;
+  if (location === PIP_LOCATION) {
+    if (state.pipWindow) syncPipLoop(state, state.pipWindow);
+    return;
+  }
+  if (!state.instance && !state.contextReleased) return;
+  if (isHiddenForRelease(state)) {
+    stopKawarpLoop(state);
+    if (state.instance) scheduleHiddenRelease(state, location);
+    return;
+  }
+  clearHiddenReleaseTimer(state);
+  if (state.contextReleased) {
+    void recreateHiddenContext(state, location);
+    return;
+  }
+  if (!state.instance) return;
   if (shouldRunLoopForState(state)) {
     startKawarpLoop(state, location);
   } else {
@@ -483,10 +757,12 @@ let videoWatcherId: number | null = null;
 const syncHostSurfaceDetached = (): void => {
   const detached = isHostSurfaceDetached(document);
   for (const [location, state] of kawarps) {
-    if (location === PIP_LOCATION || !state.instance) continue;
+    if (location === PIP_LOCATION) continue;
+    if (!state.instance && !state.contextReleased) continue;
     if (detached) {
       stopKawarpLoop(state);
       if (state.videoSource) stopFollowingVideo(state);
+      if (state.instance) scheduleHiddenRelease(state, location);
     } else {
       syncKawarpLoop(state, location);
     }
@@ -499,7 +775,8 @@ const syncHostSurfaceDetached = (): void => {
 /** Re-evaluate main loops after a visibility signal (window events or navigationManager poll). */
 export const syncRenderVisibility = (): void => {
   for (const [location, state] of kawarps) {
-    if (location === PIP_LOCATION || !state.instance) continue;
+    if (location === PIP_LOCATION) continue;
+    if (!state.instance && !state.contextReleased) continue;
     syncKawarpLoop(state, location);
   }
   syncVideoSources();
@@ -544,7 +821,7 @@ export const setPlaybackPaused = (paused: boolean): void => {
   playbackPaused = paused;
   if (!PAUSE_WHEN_PLAYBACK_PAUSED) return;
   for (const [location, state] of kawarps) {
-    if (location === PIP_LOCATION || !state.instance) continue;
+    if (location === PIP_LOCATION || (!state.instance && !state.contextReleased)) continue;
     syncKawarpLoop(state, location);
   }
 };
@@ -560,6 +837,7 @@ const ensureHostDetachedObserver = (): void => {
 
 const canSampleForState = (state: KawarpState): boolean =>
   !!state.instance &&
+  !state.contextReleased &&
   !!state.container?.isConnected &&
   state.isVisible &&
   state.container.ownerDocument.visibilityState === "visible" &&
@@ -769,7 +1047,7 @@ const syncVideoSource = (
   now: number
 ): void => {
   const settings = state.lastSettings;
-  if (!state.instance || !settings) return;
+  if (!state.instance || state.contextReleased || !settings) return;
 
   if (!settings.videoEnabled) {
     if (state.videoMode) leaveVideoMode(state, location);
@@ -995,7 +1273,7 @@ export const createKawarp = async (
 
   let state = getKawarpState(location);
 
-  if (state.instance) {
+  if (state.instance || state.contextReleased) {
     logger.log(`Kawarp already exists for ${location}, destroying first`);
     destroyKawarp(location);
     state = getKawarpState(location);
@@ -1152,7 +1430,7 @@ export const createKawarp = async (
 
       if (state.isVisible !== isVisible) {
         state.isVisible = isVisible;
-        if (state.instance) {
+        if (state.instance || state.contextReleased) {
           syncKawarpLoop(state, location);
         }
       }
@@ -1184,6 +1462,9 @@ export const destroyKawarp = (location?: string): void => {
   if (location) {
     const state = getKawarpState(location);
     logger.log(`Destroying kawarp for location: ${location}`);
+    clearHiddenReleaseTimer(state);
+    state.stopWatchingPipVisibility?.();
+    state.stopWatchingPipVisibility = null;
     stopFollowingVideo(state);
     state.stopWatchingOutput?.();
     state.stopWatchingOutput = null;
@@ -1206,13 +1487,24 @@ export const destroyKawarp = (location?: string): void => {
     }
     if (state.instance) {
       stopKawarpLoop(state);
-      state.instance.dispose();
+      const instance = state.instance;
       state.instance = null;
+      try {
+        instance.dispose();
+      } catch (error) {
+        logger.error("Kawarp dispose failed while destroying:", error);
+      }
+      releaseWebGLContext(state.canvas);
     }
+    state.snapshotElement?.remove?.();
+    state.snapshotElement = null;
     state.pipWindow = null;
     state.pipAnimationId = null;
     state.renderAnimationId = null;
     state.lastRenderAt = Number.NEGATIVE_INFINITY;
+    state.hiddenReleaseTimerId = null;
+    state.contextReleased = false;
+    state.contextRecreating = false;
     if (state.container) {
       state.container.remove();
       state.container = null;
@@ -1237,12 +1529,16 @@ export const destroyKawarp = (location?: string): void => {
     state.currentSpeed = 1;
     state.targetSpeed = 1;
     state.isPaused = false;
+    state.videoMode = false;
+    state.videoSource = null;
+    state.videoUnavailableSince = null;
+    state.failedVideoSrc = null;
     state.lastAppliedTransition = null;
     state.lastAppliedFilter = null;
     state.lastAppliedBrightness = null;
 
     kawarps.delete(location);
-    if (!Array.from(kawarps.values()).some(state => state.instance)) {
+    if (!Array.from(kawarps.values()).some(state => state.instance || state.contextReleased)) {
       stopVideoWatcher();
       cleanupRenderVisibilityListeners();
       hostDetachedObserver?.disconnect();
@@ -1266,7 +1562,7 @@ const processQueuedImage = (state: KawarpState, location: string): void => {
 
 const processImageTransition = async (state: KawarpState, imageUrl: string, location: string): Promise<void> => {
   // Loading artwork would replace the video; leaveVideoMode restores the current artwork instead.
-  if (!state.instance || !state.container || state.videoMode) return;
+  if (!state.instance || !state.container || state.videoMode || state.contextReleased) return;
 
   const transitionDuration = state.lastSettings?.kawarpTransitionDuration ?? 1000;
 
@@ -1300,13 +1596,20 @@ const processImageTransition = async (state: KawarpState, imageUrl: string, loca
 export const updateKawarpImage = async (location: string = "player"): Promise<void> => {
   const state = getKawarpState(location);
 
-  if (!state.instance || !state.container) return;
+  if (!state.container || (!state.instance && !state.contextReleased)) return;
 
   let albumArtUrl = getAlbumArtUrl();
   if (!albumArtUrl || albumArtUrl === state.currentImageUrl) return;
 
   albumArtUrl = await resolveImageUrl(albumArtUrl);
   if (albumArtUrl === state.currentImageUrl) return;
+
+  if (state.contextReleased) {
+    state.pendingImageUrl = albumArtUrl;
+    lastKnownImageUrl = albumArtUrl;
+    return;
+  }
+  if (!state.instance) return;
 
   if (state.isTransitioning) {
     logger.log(`Transition in progress for ${location}, queueing image:`, albumArtUrl);
@@ -1325,7 +1628,12 @@ export const updateKawarpSpeed = (
   const updateForLocation = (loc: string) => {
     const state = getKawarpState(loc);
 
-    if (!state.instance || !state.container) {
+    if ((!state.instance && !state.contextReleased) || !state.container) {
+      return;
+    }
+
+    if (!state.instance) {
+      state.lastMultipliers = { ...multipliers };
       return;
     }
 
@@ -1371,7 +1679,7 @@ export const updateKawarpSettings = (
   const updateForLocation = (loc: string) => {
     const state = getKawarpState(loc);
 
-    if (!state.instance || !state.container) {
+    if ((!state.instance && !state.contextReleased) || !state.container) {
       return;
     }
 
@@ -1388,6 +1696,20 @@ export const updateKawarpSettings = (
 
     state.lastSettings = { ...settings };
     state.lastMultipliers = { ...multipliers };
+    if (!state.instance) {
+      if (!settings.videoEnabled && state.videoMode) {
+        state.videoMode = false;
+        state.videoSource = null;
+        state.videoUnavailableSince = null;
+        state.highlightLuminance = null;
+        state.brightnessSampledAt = 0;
+        state.brightnessSampledTime = -1;
+        state.brightnessSampledSrc = null;
+      }
+      state.container.style.opacity = String(isVideoMode(state) ? settings.videoOpacity : settings.kawarpOpacity);
+      applyArtworkBrightness(state, SETTING_CHANGE_FILTER_TRANSITION_MS);
+      return;
+    }
     applyModeSettings(state);
     if (state.videoSource)
       state.instance.loadVideo(state.videoSource, videoSourceOptions(state, state.videoSource, settings));
@@ -1409,13 +1731,18 @@ export const hasKawarp = (location?: string): boolean => {
   if (location) {
     const state = getKawarpState(location);
     return (
-      state.instance !== null && state.container !== null && state.container.ownerDocument.contains(state.container)
+      (state.instance !== null || state.contextReleased) &&
+      state.container !== null &&
+      state.container.ownerDocument.contains(state.container)
     );
   }
   return (
     kawarps.size > 0 &&
     Array.from(kawarps.values()).some(
-      s => s.instance !== null && s.container !== null && s.container.ownerDocument.contains(s.container)
+      s =>
+        (s.instance !== null || s.contextReleased) &&
+        s.container !== null &&
+        s.container.ownerDocument.contains(s.container)
     )
   );
 };
@@ -1433,10 +1760,14 @@ export const cleanupOrphanedKawarps = (): void => {
 export const pauseKawarp = (location?: string): void => {
   const pauseForLocation = (loc: string) => {
     const state = getKawarpState(loc);
-    if (!state.instance || state.isPaused) return;
+    if ((!state.instance && !state.contextReleased) || state.isPaused) return;
 
     state.isPaused = true;
     state.targetSpeed = 0;
+    if (!state.instance) {
+      state.currentSpeed = 0;
+      return;
+    }
 
     if (state.speedAnimationId === null) {
       state.speedAnimationId = requestAnimationFrame(() => animateSpeed(state));
@@ -1455,13 +1786,17 @@ export const pauseKawarp = (location?: string): void => {
 export const resumeKawarp = (location?: string): void => {
   const resumeForLocation = (loc: string) => {
     const state = getKawarpState(loc);
-    if (!state.instance || !state.isVisible || !state.isPaused) return;
+    if ((!state.instance && !state.contextReleased) || !state.isVisible || !state.isPaused) return;
 
     state.isPaused = false;
     syncKawarpLoop(state, loc);
 
     const settings = state.lastSettings ?? DEFAULT_GRADIENT_SETTINGS;
     state.targetSpeed = modeMotion(state, settings, state.lastMultipliers ?? DEFAULT_DYNAMIC_MULTIPLIERS).speed;
+    if (!state.instance) {
+      state.currentSpeed = 0;
+      return;
+    }
 
     if (state.speedAnimationId === null) {
       state.speedAnimationId = requestAnimationFrame(() => animateSpeed(state));
@@ -1486,7 +1821,7 @@ export const createPipKawarp = async (
   if (creationInProgress.has(PIP_LOCATION)) return false;
 
   let state = getKawarpState(PIP_LOCATION);
-  if (state.instance) {
+  if (state.instance || state.contextReleased) {
     destroyKawarp(PIP_LOCATION);
     state = getKawarpState(PIP_LOCATION);
   }
@@ -1545,8 +1880,10 @@ export const createPipKawarp = async (
       }
     }
 
-    startPipLoop(state, pipWindow);
+    state.pipWindow = pipWindow;
     state.container.style.opacity = String(isVideoMode(state) ? settings.videoOpacity : settings.kawarpOpacity);
+    attachPipVisibilityListener(state, pipWindow);
+    syncPipLoop(state, pipWindow);
     startVideoWatcher();
 
     logger.log("Mounted kawarp in the floating window");
@@ -1562,7 +1899,15 @@ export const createPipKawarp = async (
 
 export const setPipKawarpImage = async (imageUrl: string): Promise<void> => {
   const state = getKawarpState(PIP_LOCATION);
-  if (!state.instance || imageUrl === state.currentImageUrl) return;
+  if (!state.instance && !state.contextReleased) return;
+  if (imageUrl === state.currentImageUrl) return;
+
+  if (state.contextReleased) {
+    state.pendingImageUrl = imageUrl;
+    lastKnownImageUrl = imageUrl;
+    return;
+  }
+  if (!state.instance) return;
 
   if (state.isTransitioning) {
     state.pendingImageUrl = imageUrl;

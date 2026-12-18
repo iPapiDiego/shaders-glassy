@@ -10,11 +10,14 @@ import {
   type GradientSettings,
 } from "../shared/constants/gradientSettings";
 import {
+  HIDDEN_RELEASE_MS,
   hasFiniteFrameRateCap,
   MAX_RENDER_FPS,
   shouldRenderFrameAt,
   videoMotion,
 } from "../shared/utils/videoSettings";
+
+export { HIDDEN_RELEASE_MS };
 
 interface FullscreenShaderMessageDetail {
   settings?: GradientSettings;
@@ -167,6 +170,10 @@ function installFullscreenShaders(): void {
   let renderAnimationId: number | null = null;
   let lastRenderAt = Number.NEGATIVE_INFINITY;
   let disposed = false;
+  let hiddenReleaseTimerId: number | null = null;
+  let contextReleased = false;
+  let contextRecreating = false;
+  let snapshotElement: HTMLElement | null = null;
 
   interface KawarpLoopInternals {
     animationId: number | null;
@@ -210,8 +217,219 @@ function installFullscreenShaders(): void {
     instance?.stop();
   };
 
+  const clearHiddenReleaseTimer = (): void => {
+    if (hiddenReleaseTimerId === null) return;
+    window.clearTimeout(hiddenReleaseTimerId);
+    hiddenReleaseTimerId = null;
+  };
+
+  const releaseWebGLContext = (target: HTMLCanvasElement | null): void => {
+    if (!target || typeof target.getContext !== "function") return;
+    try {
+      const gl = (target.getContext("webgl2") ?? target.getContext("webgl")) as
+        | WebGLRenderingContext
+        | WebGL2RenderingContext
+        | null;
+      gl?.getExtension("WEBGL_lose_context")?.loseContext();
+    } catch {
+      // The context may already be lost or the canvas detached.
+    }
+  };
+
+  const captureFrameSnapshot = (): HTMLElement | null => {
+    if (!canvas || !container) return null;
+    const doc = canvas.ownerDocument;
+    try {
+      const width = canvas.width;
+      const height = canvas.height;
+      if (width > 0 && height > 0 && typeof canvas.getContext === "function") {
+        const snapshot = doc.createElement("canvas");
+        snapshot.width = width;
+        snapshot.height = height;
+        snapshot.style.cssText = canvas.style.cssText || "width:100%;height:100%;display:block;";
+        const context = snapshot.getContext("2d");
+        if (context) {
+          context.drawImage(canvas, 0, 0);
+          return snapshot;
+        }
+      }
+    } catch (error) {
+      console.warn("[BLS] Fullscreen last-frame capture failed:", error);
+    }
+    const artworkUrl = pendingImageUrl ?? currentImageUrl ?? readArtworkUrl();
+    if (artworkUrl) {
+      const img = document.createElement("img");
+      img.src = artworkUrl;
+      img.alt = "";
+      img.draggable = false;
+      img.style.cssText = "width:100%;height:100%;object-fit:cover;display:block;pointer-events:none;";
+      return img;
+    }
+    return null;
+  };
+
+  const scheduleHiddenRelease = (): void => {
+    if (!instance || contextReleased || hiddenReleaseTimerId !== null) return;
+    hiddenReleaseTimerId = window.setTimeout(() => {
+      hiddenReleaseTimerId = null;
+      if (!instance || contextReleased || windowVisible) return;
+      releaseHiddenContext();
+    }, HIDDEN_RELEASE_MS);
+  };
+
+  const releaseHiddenContext = (): void => {
+    const activeInstance = instance;
+    const activeCanvas = canvas;
+    if (!activeInstance || contextReleased || windowVisible) return;
+    const snapshot = captureFrameSnapshot();
+    if (isLoopRunning) {
+      isLoopRunning = false;
+      stopRenderLoop();
+    }
+    if (scaleAnimationId !== null) {
+      cancelAnimationFrame(scaleAnimationId);
+      scaleAnimationId = null;
+    }
+    if (transitionTimerId !== null) {
+      clearTimeout(transitionTimerId);
+      transitionTimerId = null;
+    }
+    isTransitioning = false;
+    try {
+      activeInstance.unloadVideo();
+    } catch {
+      // The video may already be unloaded.
+    }
+    try {
+      activeInstance.dispose();
+    } catch (error) {
+      console.warn("[BLS] Fullscreen dispose failed while releasing hidden context:", error);
+    }
+    releaseWebGLContext(activeCanvas);
+    videoSource = null;
+    videoUnavailableSince = null;
+    if (container) {
+      if (snapshot) {
+        if (activeCanvas?.parentNode === container) container.replaceChild(snapshot, activeCanvas);
+        else container.appendChild(snapshot);
+      } else if (activeCanvas?.parentNode) {
+        activeCanvas.parentNode.removeChild(activeCanvas);
+      }
+    }
+    snapshotElement = snapshot;
+    instance = null;
+    canvas = null;
+    contextReleased = true;
+  };
+
+  const recreateHiddenContext = async (): Promise<void> => {
+    if (!contextReleased || contextRecreating || disposed || !windowVisible || !settings.enabled) return;
+    const host = document.getElementById("player-page");
+    if (!host || !container) return;
+    contextRecreating = true;
+    let nextInstance: Kawarp | null = null;
+    let nextCanvas: HTMLCanvasElement | null = null;
+    try {
+      const initialArtwork = pendingImageUrl ?? currentImageUrl ?? readArtworkUrl();
+      nextCanvas = document.createElement("canvas");
+      nextCanvas.style.cssText = "width:100%;height:100%;display:block;";
+      const motion = computeMotion();
+      nextInstance = new Kawarp(nextCanvas, {
+        highPrecisionInput: true,
+        highPrecisionOutput: hasHdrDisplay(nextCanvas),
+        warpIntensity: isVideoMode() ? settings.videoWarpIntensity : settings.kawarpWarpIntensity,
+        blurPasses: isVideoMode() ? settings.videoBlurPasses : settings.kawarpBlurPasses,
+        animationSpeed: isEffectivelyPaused() ? 0 : motion.speed,
+        transitionDuration: settings.kawarpTransitionDuration,
+        saturation: isVideoMode() ? settings.videoSaturation : settings.kawarpSaturation,
+        dithering: outputDithering(isVideoMode() ? settings.videoDithering : settings.kawarpDithering),
+        scale: currentScale,
+      });
+      instance = nextInstance;
+      canvas = nextCanvas;
+      if (initialArtwork) {
+        try {
+          await loadArtwork(nextInstance, initialArtwork);
+        } catch (error) {
+          console.warn("[BLS] Fullscreen artwork reload after hidden release failed:", error);
+        }
+      }
+      if (disposed || instance !== nextInstance || !contextReleased || !container) {
+        if (instance === nextInstance) {
+          try {
+            nextInstance.dispose();
+          } catch {
+            // Best effort cleanup of the failed recreation.
+          }
+          releaseWebGLContext(nextCanvas);
+          instance = null;
+          canvas = null;
+        }
+        return;
+      }
+      if (initialArtwork) {
+        currentImageUrl = initialArtwork;
+        if (pendingImageUrl === initialArtwork) pendingImageUrl = null;
+      }
+      try {
+        nextInstance.renderFrame();
+      } catch (error) {
+        console.warn("[BLS] Fullscreen render after hidden release failed:", error);
+      }
+      if (snapshotElement && snapshotElement.parentNode === container) {
+        container.replaceChild(nextCanvas, snapshotElement);
+      } else {
+        container.appendChild(nextCanvas);
+      }
+      snapshotElement = null;
+      contextReleased = false;
+      contextRecreating = false;
+      applyModeOptions();
+      applyBrightness();
+      processQueuedImage();
+      syncVideoWatcher();
+      syncVideoSource();
+      syncLoopRunning();
+    } catch (error) {
+      console.warn("[BLS] Fullscreen context recreation failed:", error);
+      if (nextInstance && instance === nextInstance) {
+        try {
+          nextInstance.dispose();
+        } catch {
+          // Best effort cleanup of the failed recreation.
+        }
+        releaseWebGLContext(nextCanvas);
+        instance = null;
+        canvas = null;
+      }
+    } finally {
+      contextRecreating = false;
+    }
+  };
+
   const syncLoopRunning = (): void => {
-    if (!instance || disposed) {
+    if (disposed) {
+      isLoopRunning = false;
+      return;
+    }
+    if (!windowVisible) {
+      if (isLoopRunning) {
+        isLoopRunning = false;
+        stopRenderLoop();
+      }
+      if (scaleAnimationId !== null) {
+        cancelAnimationFrame(scaleAnimationId);
+        scaleAnimationId = null;
+      }
+      if (instance) scheduleHiddenRelease();
+      return;
+    }
+    clearHiddenReleaseTimer();
+    if (contextReleased) {
+      void recreateHiddenContext();
+      return;
+    }
+    if (!instance) {
       isLoopRunning = false;
       return;
     }
@@ -230,7 +448,7 @@ function installFullscreenShaders(): void {
   };
 
   const syncVideoWatcher = (): void => {
-    if (!instance || disposed || !windowVisible) {
+    if (!instance || disposed || contextReleased || !windowVisible) {
       if (videoWatcherId !== null) {
         clearInterval(videoWatcherId);
         videoWatcherId = null;
@@ -329,7 +547,7 @@ function installFullscreenShaders(): void {
   };
 
   const applyMotionOnly = (): void => {
-    if (!instance) return;
+    if (!instance || contextReleased) return;
     const motion = computeMotion();
     instance.animationSpeed = isEffectivelyPaused() ? 0 : motion.speed;
     targetScale = motion.scale;
@@ -339,7 +557,7 @@ function installFullscreenShaders(): void {
   };
 
   const applyModeOptions = (updateOpacity = true): void => {
-    if (!instance) return;
+    if (!instance || contextReleased) return;
     const video = isVideoMode();
     const motion = computeMotion();
     instance.setOptions({
@@ -378,7 +596,7 @@ function installFullscreenShaders(): void {
   };
 
   const transitionImage = async (url: string): Promise<void> => {
-    if (!instance || isVideoActive || disposed) return;
+    if (!instance || contextReleased || isVideoActive || disposed) return;
     const isInitial = currentImageUrl === null;
     isTransitioning = true;
     if (transitionTimerId !== null) clearTimeout(transitionTimerId);
@@ -407,7 +625,8 @@ function installFullscreenShaders(): void {
   const setArtwork = (url: string | null): void => {
     if (!url || url === currentImageUrl) return;
     if (!instance) {
-      currentImageUrl = url;
+      if (contextReleased) pendingImageUrl = url;
+      else currentImageUrl = url;
       return;
     }
     if (isVideoActive) {
@@ -490,7 +709,7 @@ function installFullscreenShaders(): void {
   };
 
   const syncVideoSource = (): void => {
-    if (!instance || disposed) return;
+    if (!instance || contextReleased || disposed) return;
     if (!settings.videoEnabled) {
       if (isVideoActive) leaveVideoMode();
       return;
@@ -546,6 +765,7 @@ function installFullscreenShaders(): void {
   };
 
   const destroyMount = (): void => {
+    clearHiddenReleaseTimer();
     if (fadeTimer !== null) {
       clearTimeout(fadeTimer);
       fadeTimer = null;
@@ -580,13 +800,19 @@ function installFullscreenShaders(): void {
     lastAppliedFilter = null;
     lastAppliedBrightness = null;
     isLoopRunning = false;
+    const activeCanvas = canvas;
     try {
       instance?.unloadVideo();
       instance?.dispose();
     } catch {
       // Lost WebGL context.
     }
+    releaseWebGLContext(activeCanvas);
     instance = null;
+    snapshotElement?.remove?.();
+    snapshotElement = null;
+    contextReleased = false;
+    contextRecreating = false;
     container?.remove();
     backdrop?.remove();
     document.getElementById(CONTAINER_ID)?.remove();
@@ -597,7 +823,7 @@ function installFullscreenShaders(): void {
   };
 
   const ensureMount = (): void => {
-    if (disposed || !settings.enabled || instance) return;
+    if (disposed || !settings.enabled || instance || contextReleased) return;
     const host = document.getElementById("player-page");
     if (!host) return;
 
@@ -710,6 +936,10 @@ function installFullscreenShaders(): void {
       return;
     }
     if (!instance) {
+      if (contextReleased) {
+        syncLoopRunning();
+        return;
+      }
       ensureMount();
       return;
     }
