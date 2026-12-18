@@ -69,8 +69,8 @@ export const DEFAULT_GRADIENT_SETTINGS: GradientSettings = {
   kawarpSaturation: 2,
   kawarpDithering: 0.008,
   kawarpAudioScaleBoost: 2,
-  // Video defaults; 0 FPS limit follows decoded frames.
-  videoEnabled: true,
+  // Video defaults (opt-in; use artwork/cover background by default); 0 FPS limit follows decoded frames.
+  videoEnabled: false,
   videoOpacity: 1,
   videoWarpIntensity: 1,
   videoBlurPasses: 8,
