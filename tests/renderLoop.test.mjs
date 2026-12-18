@@ -95,6 +95,19 @@ test("render loop decision pauses on hidden/detached/offscreen/paused states", (
   assert.equal(shouldRunRenderLoop({ ...running, playbackPaused: false, pauseWhenPlaybackPaused: true }), true);
 });
 
+test("returning to visible reactivates the render loop after an occlusion pause", () => {
+  const hidden = {
+    isIntersecting: true,
+    hostSurfaceDetached: false,
+    documentVisible: false,
+    userPaused: false,
+    playbackPaused: false,
+    pauseWhenPlaybackPaused: false,
+  };
+  assert.equal(shouldRunRenderLoop(hidden), false);
+  assert.equal(shouldRunRenderLoop({ ...hidden, documentVisible: true }), true);
+});
+
 test("render loop constants expose the A/B switch and opt-in playback pause", () => {
   assert.equal(kawarpManager.PAUSE_WHEN_PLAYBACK_PAUSED, false);
   assert.ok(kawarpManager.VIDEO_WATCH_FALLBACK_MS <= 500);

@@ -438,6 +438,8 @@ const startMainKawarpLoop = (state: KawarpState): void => {
 
 const HOST_SURFACE_DETACHED_ATTR = "data-video-surface-detached";
 let hostDetachedObserver: MutationObserver | null = null;
+let renderVisibilityListenersAttached = false;
+let resizeReevaluationId: number | null = null;
 
 const isHostSurfaceDetached = (doc: Document | null | undefined): boolean =>
   doc?.documentElement?.getAttribute(HOST_SURFACE_DETACHED_ATTR) === "true";
@@ -499,13 +501,43 @@ const syncHostSurfaceDetached = (): void => {
   }
 };
 
-/** Re-evaluate main loops after navigationManager's visibility poll reports a change. */
+/** Re-evaluate main loops after a visibility signal (window events or navigationManager poll). */
 export const syncRenderVisibility = (): void => {
   for (const [location, state] of kawarps) {
     if (location === PIP_LOCATION || !state.instance) continue;
     syncKawarpLoop(state, location);
   }
   syncVideoSources();
+};
+
+const handleRenderResize = (): void => {
+  if (resizeReevaluationId !== null) return;
+  resizeReevaluationId = requestAnimationFrame(() => {
+    resizeReevaluationId = null;
+    syncRenderVisibility();
+  });
+};
+
+const attachRenderVisibilityListeners = (): void => {
+  if (renderVisibilityListenersAttached) return;
+  window.addEventListener("visibilitychange", syncRenderVisibility, true);
+  window.addEventListener("focus", syncRenderVisibility, true);
+  window.addEventListener("pageshow", syncRenderVisibility, true);
+  window.addEventListener("resize", handleRenderResize, { capture: true, passive: true });
+  renderVisibilityListenersAttached = true;
+};
+
+export const cleanupRenderVisibilityListeners = (): void => {
+  if (resizeReevaluationId !== null) {
+    cancelAnimationFrame(resizeReevaluationId);
+    resizeReevaluationId = null;
+  }
+  if (!renderVisibilityListenersAttached) return;
+  window.removeEventListener("visibilitychange", syncRenderVisibility, true);
+  window.removeEventListener("focus", syncRenderVisibility, true);
+  window.removeEventListener("pageshow", syncRenderVisibility, true);
+  window.removeEventListener("resize", handleRenderResize, true);
+  renderVisibilityListenersAttached = false;
 };
 
 /** Update playback pause state; only affects the main loop when PAUSE_WHEN_PLAYBACK_PAUSED is true. */
@@ -1109,6 +1141,7 @@ export const createKawarp = async (
   }
 
   ensureHostDetachedObserver();
+  attachRenderVisibilityListeners();
   syncKawarpLoop(state, location);
   state.isTransitioning = false;
   processQueuedImage(state, location);
@@ -1213,6 +1246,7 @@ export const destroyKawarp = (location?: string): void => {
     kawarps.delete(location);
     if (!Array.from(kawarps.values()).some(state => state.instance)) {
       stopVideoWatcher();
+      cleanupRenderVisibilityListeners();
       hostDetachedObserver?.disconnect();
       hostDetachedObserver = null;
     }

@@ -317,6 +317,7 @@ export const hasActiveEffect = (): boolean => {
 export const cleanup = (): void => {
   audioAnalysis.stopAudioAnalysis();
   kawarpManager.destroyKawarp();
+  kawarpManager.cleanupRenderVisibilityListeners();
   kawarpManager.resetVideoLookupCache();
   adState.resetAdStateCache();
   animatedArtManager.cleanup();
