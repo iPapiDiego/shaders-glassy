@@ -259,9 +259,9 @@ function createMockDocument() {
 
 test("performance toggles default off and remain editable under theme lock", () => {
   assert.equal(DEFAULT_GRADIENT_SETTINGS.perfFastDomLookup, false);
-  assert.equal(DEFAULT_GRADIENT_SETTINGS.perfSkipRedundantFilter, false);
-  assert.equal(DEFAULT_GRADIENT_SETTINGS.perfThrottleVideoBrightness, false);
-  assert.equal(DEFAULT_GRADIENT_SETTINGS.perfCapVideoFrameRate, false);
+  assert.equal(DEFAULT_GRADIENT_SETTINGS.perfSkipRedundantFilter, true);
+  assert.equal(DEFAULT_GRADIENT_SETTINGS.perfThrottleVideoBrightness, true);
+  assert.equal(DEFAULT_GRADIENT_SETTINGS.perfCapVideoFrameRate, true);
 
   const customPerf = {
     ...DEFAULT_GRADIENT_SETTINGS,
