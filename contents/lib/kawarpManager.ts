@@ -51,6 +51,8 @@ interface KawarpState {
   // constructed it (this content script's window), which stops when the main window is minimized.
   pipWindow: Window | null;
   pipAnimationId: number | null;
+  renderAnimationId: number | null;
+  lastRenderAt: number;
   lastAppliedTransition: string | null;
   lastAppliedFilter: string | null;
   lastAppliedBrightness: number | null;
@@ -89,6 +91,8 @@ const createEmptyState = (): KawarpState => ({
   stopWatchingOutput: null,
   pipWindow: null,
   pipAnimationId: null,
+  renderAnimationId: null,
+  lastRenderAt: Number.NEGATIVE_INFINITY,
   lastAppliedTransition: null,
   lastAppliedFilter: null,
   lastAppliedBrightness: null,
@@ -104,6 +108,9 @@ const SPEED_THRESHOLD = 0.001;
 
 export const PIP_LOCATION = "pip";
 
+// Upper bound for the main Kawarp render loop (frames per second). Lower it to 30 for the A/B.
+export const MAX_RENDER_FPS = 60;
+
 // Matches the cosine blend @kawarp/core uses for image crossfades.
 const KAWARP_CROSSFADE_EASING = "cubic-bezier(0.37, 0, 0.63, 1)";
 const SETTING_CHANGE_FILTER_TRANSITION_MS = 150;
@@ -118,6 +125,21 @@ const ZOOM_LERP_MAX = 1;
 const VIDEO_BRIGHTNESS_DEADBAND = 0.01;
 export const OPTIMIZED_VIDEO_BRIGHTNESS_INTERVAL_MS = 400;
 export const OPTIMIZED_VIDEO_SAMPLE_FPS = 24;
+
+/**
+ * Small allowance for vsync timestamp jitter so a 60 fps cap on a 60 Hz display
+ * does not drop every other frame, while a 30 fps cap on a 60/120 Hz display
+ * still renders at most once per two vsync intervals.
+ */
+const FRAME_INTERVAL_SLACK = 0.9;
+
+/** True when a frame is due for a loop capped at `maxFps` frames per second. */
+export const shouldRenderFrameAt = (now: number, lastRenderAt: number, maxFps: number): boolean => {
+  if (!Number.isFinite(maxFps) || maxFps <= 0) return true;
+  if (!Number.isFinite(lastRenderAt)) return true;
+  const interval = 1000 / maxFps;
+  return now - lastRenderAt >= interval * FRAME_INTERVAL_SLACK;
+};
 
 const isVideoMode = (state: KawarpState): boolean => state.videoMode && !!state.lastSettings?.videoEnabled;
 const hasHdrDisplay = (canvas: HTMLCanvasElement): boolean =>
@@ -346,7 +368,41 @@ const stopKawarpLoop = (state: KawarpState): void => {
     state.pipWindow.cancelAnimationFrame(state.pipAnimationId);
   }
   state.pipAnimationId = null;
+  if (state.renderAnimationId !== null) {
+    cancelAnimationFrame(state.renderAnimationId);
+    state.renderAnimationId = null;
+  }
+  state.lastRenderAt = Number.NEGATIVE_INFINITY;
   state.instance?.stop();
+};
+
+const startMainKawarpLoop = (state: KawarpState): void => {
+  if (!state.instance) return;
+  if (MAX_RENDER_FPS >= 60) {
+    // Default: keep @kawarp/core's native rAF loop untouched.
+    state.instance.start();
+    return;
+  }
+
+  // start() primes timing and video-frame callbacks; cancel only its rAF and drive renderFrame at the cap.
+  state.instance.start();
+  const internals = state.instance as unknown as KawarpLoopInternals;
+  if (internals.animationId !== null) {
+    cancelAnimationFrame(internals.animationId);
+    internals.animationId = null;
+  }
+  if (state.renderAnimationId !== null) return;
+
+  const tick = (now: number): void => {
+    state.renderAnimationId = null;
+    if (!state.instance) return;
+    if (shouldRenderFrameAt(now, state.lastRenderAt, MAX_RENDER_FPS)) {
+      state.lastRenderAt = now;
+      state.instance.renderFrame();
+    }
+    state.renderAnimationId = requestAnimationFrame(tick);
+  };
+  state.renderAnimationId = requestAnimationFrame(tick);
 };
 
 const HOST_SURFACE_DETACHED_ATTR = "data-video-surface-detached";
@@ -364,7 +420,7 @@ const startKawarpLoop = (state: KawarpState, location: string): void => {
   if (isHostSurfaceDetached(state.container?.ownerDocument ?? document)) {
     return;
   }
-  state.instance.start();
+  startMainKawarpLoop(state);
 };
 
 const kawarps = new Map<string, KawarpState>();
@@ -1053,6 +1109,8 @@ export const destroyKawarp = (location?: string): void => {
     }
     state.pipWindow = null;
     state.pipAnimationId = null;
+    state.renderAnimationId = null;
+    state.lastRenderAt = Number.NEGATIVE_INFINITY;
     if (state.container) {
       state.container.remove();
       state.container = null;
