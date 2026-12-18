@@ -403,6 +403,7 @@ test("applyArtworkBrightness skips redundant writes & quantizes brightness when 
     lastAppliedFilter: null,
     lastSettings: {
       ...DEFAULT_GRADIENT_SETTINGS,
+      videoEnabled: true,
       autoDimBrightArtwork: true,
       videoDimStrength: 0.3,
       videoBrightnessTransition: 150,
