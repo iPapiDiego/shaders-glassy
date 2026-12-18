@@ -14,8 +14,10 @@ import {
 import { logger } from "@/shared/utils/logger";
 import { pageFetch } from "@/shared/utils/pageFetch";
 import {
+  effectiveRenderFps,
   hasFiniteFrameRateCap,
   MAX_RENDER_FPS,
+  PAUSED_RENDER_FPS,
   shouldRenderFrameAt,
   videoMotion,
 } from "@/shared/utils/videoSettings";
@@ -113,8 +115,9 @@ const SPEED_THRESHOLD = 0.001;
 
 export const PIP_LOCATION = "pip";
 
-export { MAX_RENDER_FPS, shouldRenderFrameAt };
+export { effectiveRenderFps, MAX_RENDER_FPS, PAUSED_RENDER_FPS, shouldRenderFrameAt };
 // Opt-in: freeze the main loop while playback is paused and resume on play.
+// Playback pause still lowers the main loop cap to PAUSED_RENDER_FPS while this is false.
 export const PAUSE_WHEN_PLAYBACK_PAUSED = false;
 
 // Matches the cosine blend @kawarp/core uses for image crossfades.
@@ -419,7 +422,7 @@ const startMainKawarpLoop = (state: KawarpState): void => {
   const tick = (now: number): void => {
     state.renderAnimationId = null;
     if (!state.instance) return;
-    if (shouldRenderFrameAt(now, state.lastRenderAt, MAX_RENDER_FPS)) {
+    if (shouldRenderFrameAt(now, state.lastRenderAt, effectiveRenderFps(playbackPaused))) {
       state.lastRenderAt = now;
       state.instance.renderFrame();
     }
@@ -532,7 +535,10 @@ export const cleanupRenderVisibilityListeners = (): void => {
   renderVisibilityListenersAttached = false;
 };
 
-/** Update playback pause state; only affects the main loop when PAUSE_WHEN_PLAYBACK_PAUSED is true. */
+/**
+ * Update playback pause state. The running main loop reads it on every tick and drops to
+ * PAUSED_RENDER_FPS without restarting; only PAUSE_WHEN_PLAYBACK_PAUSED stops/starts the loop.
+ */
 export const setPlaybackPaused = (paused: boolean): void => {
   if (playbackPaused === paused) return;
   playbackPaused = paused;
