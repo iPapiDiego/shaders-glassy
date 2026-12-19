@@ -413,7 +413,13 @@ const stopKawarpLoop = (state: KawarpState): void => {
   state.instance?.stop();
 };
 
-const startMainKawarpLoop = (state: KawarpState): void => {
+let browseInteractionActive = false;
+
+export const setBrowseInteractionActive = (active: boolean): void => {
+  browseInteractionActive = active;
+};
+
+const startMainKawarpLoop = (state: KawarpState, location: string): void => {
   if (!state.instance) return;
   if (!hasFiniteFrameRateCap(MAX_RENDER_FPS)) {
     // No valid fps cap: keep @kawarp/core's native rAF loop untouched.
@@ -433,7 +439,7 @@ const startMainKawarpLoop = (state: KawarpState): void => {
   const tick = (now: number): void => {
     state.renderAnimationId = null;
     if (!state.instance) return;
-    if (shouldRenderFrameAt(now, state.lastRenderAt, effectiveRenderFps(playbackPaused))) {
+    if (shouldRenderFrameAt(now, state.lastRenderAt, effectiveRenderFps(playbackPaused || (browseInteractionActive && (location === "homepage" || location === "search"))))) {
       state.lastRenderAt = now;
       state.instance.renderFrame();
     }
@@ -722,7 +728,7 @@ const startKawarpLoop = (state: KawarpState, location: string): void => {
     return;
   }
   if (!shouldRunLoopForState(state)) return;
-  startMainKawarpLoop(state);
+  startMainKawarpLoop(state, location);
 };
 
 const syncKawarpLoop = (state: KawarpState, location: string): void => {
@@ -1159,7 +1165,7 @@ const getTargetElement = (targetSelector: string): Element | null => {
   if (targetSelector === "search-page") {
     return document.getElementById("search-page");
   }
-  return document.querySelector(".background-gradient.style-scope.ytmusic-browse-response");
+  return document.getElementById("browse-page");
 };
 
 const waitForTargetReady = async (targetSelector: string, maxWaitMs: number = 5000): Promise<boolean> => {
@@ -1381,6 +1387,7 @@ export const createKawarp = async (
 
   targetElement.insertBefore(state.backdrop, targetElement.firstChild);
   targetElement.insertBefore(state.container, state.backdrop.nextSibling);
+  if (isBrowsePage) document.documentElement.setAttribute("data-bls-browse-kawarp", "");
 
   const dynamicSpeed = settings.kawarpAnimationSpeed * multipliers.speedMultiplier;
 
@@ -1538,6 +1545,9 @@ export const destroyKawarp = (location?: string): void => {
     state.lastAppliedBrightness = null;
 
     kawarps.delete(location);
+    if (location === "homepage" || location === "search") {
+      document.documentElement.removeAttribute("data-bls-browse-kawarp");
+    }
     if (!Array.from(kawarps.values()).some(state => state.instance || state.contextReleased)) {
       stopVideoWatcher();
       cleanupRenderVisibilityListeners();

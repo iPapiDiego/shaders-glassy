@@ -30,6 +30,7 @@ export const POPUP_LOCK_HASH = "#glassy-locked";
  * the theme looks.
  */
 export const UNLOCKED_SETTING_KEYS = [
+  "showOnBrowsePages",
   "showLogs",
   "perfFastDomLookup",
   "perfSkipRedundantFilter",

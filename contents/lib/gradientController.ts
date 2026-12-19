@@ -37,19 +37,13 @@ const publishFullscreenState = (): void => {
 window.addEventListener(FULLSCREEN_REQUEST_STATE_EVENT, publishFullscreenState);
 
 const getCurrentPageType = (): "player" | "homepage" | "search" | "other" => {
-  const hasPlayerPage = !!document.getElementById("player-page");
-  const hasSearchPage = !!document.getElementById("search-page");
-  const hasHomepageGradient = !!document.querySelector(".background-gradient.style-scope.ytmusic-browse-response");
-
-  logger.log("getCurrentPageType check:", {
-    hasPlayerPage,
-    hasSearchPage,
-    hasHomepageGradient,
-  });
-
-  if (hasPlayerPage) return "player";
-  if (hasSearchPage) return "search";
-  if (hasHomepageGradient) return "homepage";
+  const layout = document.querySelector("ytmusic-app-layout");
+  const playerState = layout?.getAttribute("player-ui-state");
+  if (document.getElementById("player-page") &&
+      (layout?.hasAttribute("player-page-open") || playerState === "PLAYER_PAGE_OPEN" || playerState === "FULLSCREEN")) return "player";
+  const search = document.getElementById("search-page");
+  if (search && search.getClientRects().length > 0) return "search";
+  if (document.getElementById("browse-page")) return "homepage";
   return "other";
 };
 
@@ -103,17 +97,6 @@ const handleAudioResponsiveToggle = (): void => {
   kawarpManager.updateKawarpSpeed(gradientSettings, dynamicMultipliers);
 };
 
-const destroyBrowsePageEffects = (): void => {
-  if (kawarpManager.hasKawarp("homepage")) {
-    logger.log("Removing homepage kawarp");
-    kawarpManager.destroyKawarp("homepage");
-  }
-  if (kawarpManager.hasKawarp("search")) {
-    logger.log("Removing search kawarp");
-    kawarpManager.destroyKawarp("search");
-  }
-};
-
 /**
  * The host's preload races this content script, so the lock flag can land after the
  * settings have already been read. Re-checked on every gradient pass rather than
@@ -129,82 +112,37 @@ const enforceThemeLock = async (): Promise<void> => {
   await updateGradientSettings(locked);
 };
 
+let gradientUpdateQueue: Promise<void> = Promise.resolve();
+
 export const checkAndUpdateGradient = async (): Promise<void> => {
-  // Ahead of the `enabled` guard: `enabled` is itself a managed setting, so a
-  // locked-but-disabled state has to be able to recover from here.
   await enforceThemeLock();
-
-  if (!gradientSettings.enabled) {
-    logger.log("Effects disabled - skipping gradient update");
-    return;
-  }
-
-  kawarpManager.setPlaybackPaused(!audioAnalysis.isPlaying());
-
-  const pageType = getCurrentPageType();
-  const hasPlayerEffect = kawarpManager.hasKawarp("player");
-  const hasHomepageEffect = kawarpManager.hasKawarp("homepage");
-  const hasSearchEffect = kawarpManager.hasKawarp("search");
-
-  logger.log("checkAndUpdateGradient", {
-    pageType,
-    hasPlayerEffect,
-    hasHomepageEffect,
-    hasSearchEffect,
-    showOnBrowsePages: gradientSettings.showOnBrowsePages,
-  });
-
-  if (pageType === "player") {
-    logger.log("On player page - creating/updating kawarp");
-    if (!hasPlayerEffect) {
-      await kawarpManager.createKawarp(gradientSettings, dynamicMultipliers, "player-page");
+  const update = async (): Promise<void> => {
+    if (!gradientSettings.enabled) return;
+    kawarpManager.setPlaybackPaused(!audioAnalysis.isPlaying());
+    const pageType = getCurrentPageType();
+    const location = pageType;
+    const enabled = pageType === "player" ||
+      ((pageType === "homepage" || pageType === "search") && gradientSettings.showOnBrowsePages);
+    for (const other of ["player", "homepage", "search"]) {
+      if (!enabled || other !== location) {
+        kawarpManager.destroyKawarp(other);
+      }
+    }
+    if (!enabled || pageType === "other") return;
+    if (kawarpManager.hasKawarp(location)) {
+      await kawarpManager.updateKawarpImage(location);
     } else {
-      await kawarpManager.updateKawarpImage("player");
+      await kawarpManager.createKawarp(gradientSettings, dynamicMultipliers, getTargetSelectorFromPageType(pageType));
     }
-
-    if (gradientSettings.showOnBrowsePages) {
-      if (hasHomepageEffect) {
-        await kawarpManager.updateKawarpImage("homepage");
-      }
-      if (hasSearchEffect) {
-        await kawarpManager.updateKawarpImage("search");
-      }
-      if (!hasHomepageEffect) {
-        logger.log("Creating homepage kawarp");
-        await kawarpManager.createKawarp(gradientSettings, dynamicMultipliers, "homepage");
-      }
-      if (!hasSearchEffect) {
-        logger.log("Creating search kawarp");
-        await kawarpManager.createKawarp(gradientSettings, dynamicMultipliers, "search-page");
-      }
-    } else {
-      destroyBrowsePageEffects();
+    // Navigation or settings can change while artwork and the target are loading.
+    if (!gradientSettings.enabled || getCurrentPageType() !== pageType ||
+        (pageType !== "player" && !gradientSettings.showOnBrowsePages)) {
+      kawarpManager.destroyKawarp(location);
     }
-  } else if (pageType === "homepage" || pageType === "search") {
-    if (gradientSettings.showOnBrowsePages) {
-      const targetSelector = getTargetSelectorFromPageType(pageType);
-      const hasTargetEffect = pageType === "homepage" ? hasHomepageEffect : hasSearchEffect;
-
-      logger.log(`On ${pageType} - showOnBrowsePages enabled`, {
-        hasTargetEffect,
-      });
-
-      if (!hasTargetEffect) {
-        logger.log(`Creating ${pageType} kawarp`);
-        await kawarpManager.createKawarp(gradientSettings, dynamicMultipliers, targetSelector);
-      }
-    } else {
-      destroyBrowsePageEffects();
-    }
-
-    if (hasPlayerEffect) {
-      logger.log("Not on player page - removing player effect");
-      kawarpManager.destroyKawarp("player");
-    }
-  } else {
-    logger.log("On other page - removing all effects");
-    kawarpManager.destroyKawarp();
-  }
+  };
+  const pending = gradientUpdateQueue.then(update, update);
+  gradientUpdateQueue = pending.catch(() => {});
+  return pending;
 };
 
 export const updateGradientSettings = async (incomingSettings: GradientSettings): Promise<void> => {

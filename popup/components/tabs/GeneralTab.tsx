@@ -30,7 +30,6 @@ export const GeneralTab: React.FC<GeneralTabProps> = ({ settings, onToggleChange
       hint="Extends the effect to home and search. Costs performance."
       value={settings.showOnBrowsePages}
       onChange={value => onToggleChange("showOnBrowsePages", value)}
-      disabled={locked}
     />
     <ControlToggle
       label="Pause when inactive"

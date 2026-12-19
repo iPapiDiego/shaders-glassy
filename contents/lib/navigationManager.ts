@@ -5,9 +5,28 @@ import {
 } from "@/shared/constants/mediaElements";
 import { logger } from "@/shared/utils/logger";
 import { checkAndReconnectElement } from "./audioAnalysis";
+import { setBrowseInteractionActive } from "./kawarpManager";
 
 type UpdateCallback = () => void;
 type NavigationCallback = () => void;
+
+let interactionTimer: ReturnType<typeof setTimeout> | null = null;
+let interactionUntil = 0;
+const limitBrowseFrames = (duration: number): void => {
+  interactionUntil = Math.max(interactionUntil, Date.now() + duration);
+  setBrowseInteractionActive(true);
+  if (interactionTimer !== null) clearTimeout(interactionTimer);
+  interactionTimer = setTimeout(() => {
+    interactionTimer = null;
+    interactionUntil = 0;
+    setBrowseInteractionActive(false);
+  }, interactionUntil - Date.now());
+};
+const handlePageInteraction = (event: Event): void => {
+  const target = event.target;
+  if (target instanceof Element && target.closest("#browse-page, #search-page")) limitBrowseFrames(200);
+};
+const handleNavigationActivity = (): void => limitBrowseFrames(300);
 
 let navigationHandler: (() => void) | null = null;
 let videoPlayHandler: (() => void) | null = null;
@@ -66,6 +85,10 @@ export const initialize = (updateCallback: UpdateCallback, navigationChangeCallb
 
   setupSongImageObserver();
   setupNavigationListener();
+  document.addEventListener("scroll", handlePageInteraction, { passive: true, capture: true });
+  document.addEventListener("wheel", handlePageInteraction, { passive: true, capture: true });
+  document.addEventListener("yt-navigate-start", handleNavigationActivity, { passive: true });
+  document.addEventListener("yt-navigate-finish", handleNavigationActivity, { passive: true });
   setupVideoPlayListener();
   setupPlayerPageObserver();
   setupVisibilityHandler();
@@ -106,6 +129,7 @@ const setupNavigationListener = (): void => {
   let lastVideoId = new URL(window.location.href).searchParams.get("v");
 
   navigationHandler = () => {
+    debouncedUpdate?.();
     const currentVideoId = new URL(window.location.href).searchParams.get("v");
     if (currentVideoId && currentVideoId !== lastVideoId) {
       logger.log("Video ID changed:", lastVideoId, "->", currentVideoId);
@@ -182,6 +206,10 @@ const setupVideoPlayListener = (): void => {
 const setupPlayerPageObserver = (): void => {
   playerPageObserver = new MutationObserver(mutations => {
     for (const mutation of mutations) {
+      if (mutation.type === "attributes" && mutation.target instanceof Element && mutation.target.matches("ytmusic-app-layout")) {
+        debouncedUpdate?.();
+        break;
+      }
       if (mutation.type === "childList") {
         const addedPlayerPage = Array.from(mutation.addedNodes).some(
           node => node instanceof Element && node.id === "player-page"
@@ -203,6 +231,11 @@ const setupPlayerPageObserver = (): void => {
     playerPageObserver.observe(ytdAppElement, {
       childList: true,
       subtree: false,
+    });
+    const layout = ytdAppElement.querySelector("ytmusic-app-layout");
+    if (layout) playerPageObserver.observe(layout, {
+      attributes: true,
+      attributeFilter: ["player-page-open", "player-ui-state"],
     });
   }
 };
@@ -237,6 +270,14 @@ const setupVisibilityHandler = (): void => {
 };
 
 export const cleanup = (): void => {
+  document.removeEventListener("scroll", handlePageInteraction, true);
+  document.removeEventListener("wheel", handlePageInteraction, true);
+  document.removeEventListener("yt-navigate-start", handleNavigationActivity);
+  document.removeEventListener("yt-navigate-finish", handleNavigationActivity);
+  if (interactionTimer !== null) clearTimeout(interactionTimer);
+  interactionTimer = null;
+  interactionUntil = 0;
+  setBrowseInteractionActive(false);
   if (visibilityPollInterval) {
     clearInterval(visibilityPollInterval);
     visibilityPollInterval = null;

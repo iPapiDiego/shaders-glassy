@@ -102,7 +102,7 @@ export const DEFAULT_GRADIENT_SETTINGS: GradientSettings = {
   pauseOnInactive: false,
   // Other settings
   showLogs: false,
-  showOnBrowsePages: false,
+  showOnBrowsePages: true,
   // Animated album art
   enableAnimatedArt: true,
   // Performance optimizations (filter dedupe, brightness throttle and video frame cap on by default;
