@@ -1248,22 +1248,47 @@ const resolveImageUrl = (url: string): Promise<string> => {
   });
 };
 
+const isUsableAlbumArtImage = (image: HTMLImageElement | null): image is HTMLImageElement =>
+  !!image && !!image.src && !image.src.startsWith("data:") && image.naturalHeight > 0;
+
+const enlargeGoogleArtworkUrl = (src: string): string => {
+  try {
+    const { hostname } = new URL(src);
+    if (hostname === "lh3.googleusercontent.com" || hostname === "yt3.ggpht.com") {
+      return src.replace(/=w\d+-h\d+/, "=w544-h544");
+    }
+  } catch {
+    // Leave unparseable URLs untouched.
+  }
+  return src;
+};
+
 const getAlbumArtUrl = (): string | null => {
-  const songImage = document.querySelector(`${SONG_IMAGE_CONTAINER_SELECTOR} img`) as HTMLImageElement;
-  if (songImage?.src && !songImage.src.startsWith("data:") && songImage.naturalHeight > 0) {
+  const playerBarThumbnail = document.querySelector(
+    `${PLAYER_BAR_THUMBNAIL_CONTAINER_SELECTOR} img`
+  ) as HTMLImageElement | null;
+  if (isUsableAlbumArtImage(playerBarThumbnail)) {
+    const hqFallback = getHqFallbackUrl(playerBarThumbnail.src);
+    return hqFallback ?? enlargeGoogleArtworkUrl(playerBarThumbnail.src);
+  }
+
+  const blyricsImage = document.querySelector(
+    `${SONG_IMAGE_CONTAINER_SELECTOR} #blyrics-img`
+  ) as HTMLImageElement | null;
+  if (isUsableAlbumArtImage(blyricsImage)) {
+    return blyricsImage.src;
+  }
+
+  const songImage = (document.querySelector(
+    `${SONG_IMAGE_CONTAINER_SELECTOR} img:not(#blyrics-img)`
+  ) ?? document.querySelector(`${SONG_IMAGE_CONTAINER_SELECTOR} img`)) as HTMLImageElement | null;
+  if (isUsableAlbumArtImage(songImage)) {
     return songImage.src;
   }
 
   const videoId = getVideoIdFromUrl();
   if (videoId) {
     return `https://i.ytimg.com/vi/${videoId}/maxresdefault.jpg`;
-  }
-
-  const playerBarThumbnail = document.querySelector(
-    `${PLAYER_BAR_THUMBNAIL_CONTAINER_SELECTOR} img`
-  ) as HTMLImageElement;
-  if (playerBarThumbnail?.src && !playerBarThumbnail.src.startsWith("data:") && playerBarThumbnail.naturalHeight > 0) {
-    return playerBarThumbnail.src;
   }
 
   return null;
@@ -1623,8 +1648,9 @@ const processImageTransition = async (
     logger.log(`Updated kawarp image for ${location}:`, imageUrl);
     if (options.instant) {
       state.transitionTimeoutId = null;
-      instance.transitionDuration = transitionDuration;
+      instance.transitionDuration = 0;
       instance.renderFrame();
+      instance.transitionDuration = transitionDuration;
       state.isTransitioning = false;
       processQueuedImage(state, location);
       return;

@@ -29,6 +29,7 @@ const handlePageInteraction = (event: Event): void => {
 const handleNavigationActivity = (): void => limitBrowseFrames(300);
 
 let navigationHandler: (() => void) | null = null;
+let navigationApi: EventTarget | null = null;
 let videoPlayHandler: (() => void) | null = null;
 let listenerTarget: HTMLMediaElement | null = null;
 let songImageObserver: MutationObserver | null = null;
@@ -152,6 +153,13 @@ const setupNavigationListener = (): void => {
 
   document.addEventListener("yt-navigate-finish", navigationHandler);
   window.addEventListener("popstate", navigationHandler);
+
+  const currentNavigation = (window as unknown as { navigation?: EventTarget }).navigation;
+  if (currentNavigation && typeof currentNavigation.addEventListener === "function") {
+    navigationApi = currentNavigation;
+    currentNavigation.addEventListener("currententrychange", navigationHandler);
+    currentNavigation.addEventListener("navigatesuccess", navigationHandler);
+  }
 };
 
 const setupVideoPlayListener = (): void => {
@@ -286,6 +294,9 @@ export const cleanup = (): void => {
   }
 
   if (navigationHandler) {
+    navigationApi?.removeEventListener("currententrychange", navigationHandler);
+    navigationApi?.removeEventListener("navigatesuccess", navigationHandler);
+    navigationApi = null;
     document.removeEventListener("yt-navigate-finish", navigationHandler);
     window.removeEventListener("popstate", navigationHandler);
     navigationHandler = null;

@@ -99,6 +99,7 @@ const kawarpManagerStubUrl = moduleUrl(`
   export const updateKawarpSettings = (...args) => record("updateKawarpSettings", args);
   export const cleanupRenderVisibilityListeners = (...args) => record("cleanupRenderVisibilityListeners", args);
   export const resetVideoLookupCache = (...args) => record("resetVideoLookupCache", args);
+  export const setBrowseInteractionActive = (...args) => record("setBrowseInteractionActive", args);
 `);
 
 const gradientControllerUrl = moduleUrl(
@@ -136,6 +137,8 @@ const kawarpStubUrl = moduleUrl(`
       this.highPrecisionInput = false;
       this.animationId = null;
       this.animationSpeed = options.animationSpeed ?? 1;
+      this.coreIsTransitioning = false;
+      this.renderCalls = [];
       Kawarp.instances.push(this);
     }
     setOptions(options) {
@@ -144,6 +147,7 @@ const kawarpStubUrl = moduleUrl(`
     async loadImage(url) {
       this.loadedUrls.push(url);
       this.loadTransitionDurations.push(this.transitionDuration);
+      this.coreIsTransitioning = true;
     }
     loadVideo() {}
     unloadVideo() {
@@ -157,6 +161,11 @@ const kawarpStubUrl = moduleUrl(`
     }
     renderFrame() {
       this.rendered++;
+      this.renderCalls.push({
+        transitionDuration: this.transitionDuration,
+        coreIsTransitioning: this.coreIsTransitioning,
+      });
+      if (this.coreIsTransitioning && this.transitionDuration === 0) this.coreIsTransitioning = false;
     }
     dispose() {
       this.disposed = true;
@@ -178,6 +187,16 @@ const kawarpManagerUrl = moduleUrl(
     .replace("./adState", adStateUrl)
     .replace("./artworkBrightness", artworkBrightnessStubUrl)
 );
+const audioAnalysisNavigationStubUrl = moduleUrl(`
+  export const checkAndReconnectElement = () => {};
+`);
+const navigationManagerUrl = moduleUrl(
+  readTs("../contents/lib/navigationManager.ts")
+    .replace("@/shared/constants/mediaElements", mediaElementsUrl)
+    .replace("@/shared/utils/logger", loggerUrl)
+    .replace("./audioAnalysis", audioAnalysisNavigationStubUrl)
+    .replace("./kawarpManager", kawarpManagerStubUrl)
+);
 
 globalThis.window = { addEventListener() {}, removeEventListener() {}, dispatchEvent() {} };
 globalThis.document = { documentElement: { hasAttribute: () => false } };
@@ -192,6 +211,7 @@ globalThis.CustomEvent = MockCustomEvent;
 const { DEFAULT_DYNAMIC_MULTIPLIERS, DEFAULT_GRADIENT_SETTINGS } = await import(gradientSettingsUrl);
 const gradientController = await import(gradientControllerUrl);
 const kawarpManager = await import(kawarpManagerUrl);
+const navigationManager = await import(navigationManagerUrl);
 const KawarpStub = globalThis.__KawarpStub;
 
 const makeSettings = (overrides = {}) => ({ ...DEFAULT_GRADIENT_SETTINGS, ...overrides });
@@ -683,6 +703,8 @@ class MockDocument extends MockEventTarget {
     this._elements = [];
     this._observers = new Set();
     this._songImage = { src: "https://example.com/art.jpg", naturalHeight: 100 };
+    this._blyricsImg = null;
+    this._playerBarThumb = null;
   }
   createElement(tagName) {
     const element = new MockElement(tagName, this);
@@ -701,6 +723,9 @@ class MockDocument extends MockEventTarget {
     return this._elements.find(element => element.id === id && this.contains(element)) ?? null;
   }
   querySelector(selector) {
+    if (selector === "ytmusic-player-bar .thumbnail-image-wrapper img") return this._playerBarThumb;
+    if (selector === "#song-image #blyrics-img") return this._blyricsImg;
+    if (selector === "#song-image img:not(#blyrics-img)") return this._songImage;
     if (selector === "#song-image img") return this._songImage;
     return null;
   }
@@ -1129,5 +1154,151 @@ test("instant artwork update on a paused background loads without a transition a
     );
   } finally {
     cleanupMain();
+  }
+});
+
+test("instant artwork update renders with transitionDuration 0 before restoring the settings duration", async () => {
+  const { document, timers } = setupEnvironment();
+  try {
+    const settings = makeSettings();
+    const instance = await createKawarpFor(timers, "homepage");
+    await timers.advance(300);
+    timers.flushRafs();
+    kawarpManager.pauseKawarp("homepage", { immediate: true });
+
+    document._songImage.src = "https://example.com/art-instant.jpg";
+    await kawarpManager.updateKawarpImage("homepage", { instant: true });
+
+    const lastRender = instance.renderCalls.at(-1);
+    assert.deepEqual(
+      lastRender,
+      { transitionDuration: 0, coreIsTransitioning: true },
+      "renderFrame must close the transition with duration 0 before restoring the settings duration"
+    );
+    assert.equal(instance.coreIsTransitioning, false, "the duration-0 frame closes the core transition");
+    assert.equal(
+      instance.transitionDuration,
+      settings.kawarpTransitionDuration,
+      "the settings transition duration is restored after renderFrame"
+    );
+  } finally {
+    cleanupMain();
+  }
+});
+
+test("getAlbumArtUrl prefers the player bar thumbnail and enlarges Google artwork", async () => {
+  const { document, timers } = setupEnvironment();
+  try {
+    const instance = await createKawarpFor(timers, "homepage");
+    document._playerBarThumb = {
+      src: "https://lh3.googleusercontent.com/abc=w60-h60-l90-rj",
+      naturalHeight: 60,
+    };
+    document._blyricsImg = { src: "https://example.com/blyrics.jpg", naturalHeight: 100 };
+    document._songImage = { src: "https://example.com/native.jpg", naturalHeight: 100 };
+    await kawarpManager.updateKawarpImage("homepage", { instant: true });
+    assert.equal(
+      instance.loadedUrls.at(-1),
+      "https://lh3.googleusercontent.com/abc=w544-h544-l90-rj",
+      "player bar thumbnails win and keep their flags when enlarged"
+    );
+
+    document._playerBarThumb = {
+      src: "https://yt3.ggpht.com/ytc/xyz=w60-h60-p-k-no-nu",
+      naturalHeight: 60,
+    };
+    await kawarpManager.updateKawarpImage("homepage", { instant: true });
+    assert.equal(
+      instance.loadedUrls.at(-1),
+      "https://yt3.ggpht.com/ytc/xyz=w544-h544-p-k-no-nu",
+      "yt3.ggpht.com thumbnails are enlarged too"
+    );
+
+    document._playerBarThumb = {
+      src: "https://i.ytimg.com/vi/VID123/mqdefault.jpg",
+      naturalHeight: 60,
+    };
+    await kawarpManager.updateKawarpImage("homepage", { instant: true });
+    assert.equal(
+      instance.loadedUrls.at(-1),
+      "https://i.ytimg.com/vi/VID123/hqdefault.jpg",
+      "i.ytimg.com player bar thumbnails use hqdefault"
+    );
+  } finally {
+    cleanupMain();
+  }
+});
+
+test("getAlbumArtUrl falls back from player bar to #blyrics-img, native image and maxres", async () => {
+  const { document, window, timers } = setupEnvironment();
+  try {
+    const instance = await createKawarpFor(timers, "homepage");
+    document._playerBarThumb = { src: "data:image/jpeg;base64,abc", naturalHeight: 60 };
+    document._blyricsImg = { src: "https://example.com/blyrics-loaded.jpg", naturalHeight: 100 };
+    document._songImage = { src: "https://example.com/native-loaded.jpg", naturalHeight: 100 };
+    await kawarpManager.updateKawarpImage("homepage", { instant: true });
+    assert.equal(
+      instance.loadedUrls.at(-1),
+      "https://example.com/blyrics-loaded.jpg",
+      "unloaded or data: images are skipped and #blyrics-img comes next"
+    );
+
+    document._blyricsImg = { src: "", naturalHeight: 0 };
+    await kawarpManager.updateKawarpImage("homepage", { instant: true });
+    assert.equal(
+      instance.loadedUrls.at(-1),
+      "https://example.com/native-loaded.jpg",
+      "the native #song-image img is tried after #blyrics-img"
+    );
+
+    document._songImage = { src: "https://example.com/unloaded.jpg", naturalHeight: 0 };
+    window.location.href = "https://music.youtube.com/watch?v=VIDEOID";
+    await kawarpManager.updateKawarpImage("homepage", { instant: true });
+    assert.equal(
+      instance.loadedUrls.at(-1),
+      "https://i.ytimg.com/vi/VIDEOID/maxresdefault.jpg",
+      "maxres by current videoId remains the last fallback"
+    );
+  } finally {
+    cleanupMain();
+  }
+});
+
+test("Navigation API URL changes trigger gradient updates and video retries", async () => {
+  const { window, timers } = setupEnvironment();
+  window.navigation = new MockEventTarget();
+  try {
+    let updates = 0;
+    navigationManager.initialize(async () => {
+      updates++;
+    });
+
+    window.location.href = "https://music.youtube.com/search?q=queen";
+    window.navigation.dispatch("currententrychange", { navigationType: "push" });
+    await timers.advance(300);
+    assert.equal(updates, 1, "currententrychange triggers the debounced gradient update");
+
+    window.location.href = "https://music.youtube.com/";
+    window.navigation.dispatch("navigatesuccess");
+    await timers.advance(300);
+    assert.equal(updates, 2, "navigatesuccess triggers the debounced gradient update");
+
+    window.location.href = "https://music.youtube.com/watch?v=nextVideo";
+    window.navigation.dispatch("currententrychange", {});
+    await timers.advance(300);
+    assert.equal(updates, 3);
+    await timers.advance(1500);
+    assert.equal(updates, 4, "a video ID change schedules the 1500 ms retry");
+
+    navigationManager.cleanup();
+    window.location.href = "https://music.youtube.com/search?q=after-cleanup";
+    window.navigation.dispatch("currententrychange", {});
+    await timers.advance(500);
+    assert.equal(updates, 4, "cleanup removes the Navigation API listeners");
+  } finally {
+    try {
+      navigationManager.cleanup();
+    } catch {}
+    restoreGlobals();
   }
 });
