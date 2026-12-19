@@ -63,12 +63,12 @@ const animatedArtManagerStubUrl = moduleUrl(`
   export const cleanup = () => {};
 `);
 const audioAnalysisStubUrl = moduleUrl(`
-  export const isPlaying = () => false;
+  export const isPlaying = () => Boolean(globalThis.__isPlaying);
   export const setAudioLogging = () => {};
   export const startAudioAnalysis = () => {};
   export const stopAudioAnalysis = () => {};
-  export const setPlaybackStateCallback = () => {};
-  export const isAudioInitialized = () => false;
+  export const setPlaybackStateCallback = callback => { globalThis.__playbackCallback = callback; };
+  export const isAudioInitialized = () => Boolean(globalThis.__isAudioInitialized);
 `);
 const pipManagerStubUrl = moduleUrl(`export const sync = () => {};`);
 const kawarpManagerStubUrl = moduleUrl(`
@@ -257,6 +257,9 @@ const setupGradientTest = async ({ page = "player", alive = [], settings = {} } 
   globalThis.__kawarpAlive = new Set(alive);
   globalThis.__kawarpCalls = [];
   globalThis.__onCreateKawarp = null;
+  globalThis.__isPlaying = false;
+  globalThis.__isAudioInitialized = false;
+  globalThis.__playbackCallback = null;
   await gradientController.initializeSettings();
   globalThis.__kawarpCalls.length = 0;
   return env;
@@ -267,10 +270,12 @@ test("switching player -> homepage -> player pauses/resumes backgrounds instead 
 
   await gradientController.checkAndUpdateGradient();
   assert.equal(callsNamed("destroyKawarp").length, 0);
+  const initialPauses = callsNamed("pauseKawarp");
   assert.deepEqual(
-    [...new Set(callsNamed("pauseKawarp").map(c => c.args[0]))].sort(),
+    [...new Set(initialPauses.map(c => c.args[0]))].sort(),
     ["homepage", "search"]
   );
+  assert.ok(initialPauses.every(c => c.args[1]?.immediate === true), "navigation pauses are immediate");
   assert.deepEqual(callsNamed("resumeKawarp").map(c => c.args[0]), ["player"]);
 
   let mark = globalThis.__kawarpCalls.length;
@@ -278,7 +283,10 @@ test("switching player -> homepage -> player pauses/resumes backgrounds instead 
   await gradientController.checkAndUpdateGradient();
   let delta = callsAfter(mark);
   assert.equal(delta.filter(c => c.name === "destroyKawarp").length, 0, "leaving a view must not destroy its background");
-  assert.ok(delta.some(c => c.name === "pauseKawarp" && c.args[0] === "player"), "inactive player pauses");
+  assert.ok(
+    delta.some(c => c.name === "pauseKawarp" && c.args[0] === "player" && c.args[1]?.immediate === true),
+    "inactive player pauses immediately"
+  );
   assert.ok(delta.some(c => c.name === "createKawarp" && c.args[2] === "homepage"), "homepage is created once");
 
   mark = globalThis.__kawarpCalls.length;
@@ -286,7 +294,10 @@ test("switching player -> homepage -> player pauses/resumes backgrounds instead 
   await gradientController.checkAndUpdateGradient();
   delta = callsAfter(mark);
   assert.equal(delta.filter(c => c.name === "destroyKawarp").length, 0, "returning to player must not destroy homepage");
-  assert.ok(delta.some(c => c.name === "pauseKawarp" && c.args[0] === "homepage"), "inactive homepage pauses");
+  assert.ok(
+    delta.some(c => c.name === "pauseKawarp" && c.args[0] === "homepage" && c.args[1]?.immediate === true),
+    "inactive homepage pauses immediately"
+  );
   assert.ok(delta.some(c => c.name === "resumeKawarp" && c.args[0] === "player"), "active player resumes");
   assert.ok(delta.some(c => c.name === "updateKawarpImage" && c.args[0] === "player"));
   assert.equal(delta.filter(c => c.name === "createKawarp").length, 0, "existing player background is reused");
@@ -296,7 +307,9 @@ test("switching player -> homepage -> player pauses/resumes backgrounds instead 
   await gradientController.checkAndUpdateGradient();
   delta = callsAfter(mark);
   assert.equal(delta.filter(c => c.name === "destroyKawarp").length, 0, "returning to homepage must not destroy player");
-  assert.ok(delta.some(c => c.name === "pauseKawarp" && c.args[0] === "player"));
+  assert.ok(
+    delta.some(c => c.name === "pauseKawarp" && c.args[0] === "player" && c.args[1]?.immediate === true)
+  );
   assert.ok(delta.some(c => c.name === "resumeKawarp" && c.args[0] === "homepage"), "previously paused homepage resumes");
   assert.ok(delta.some(c => c.name === "updateKawarpImage" && c.args[0] === "homepage"));
   assert.equal(delta.filter(c => c.name === "createKawarp").length, 0, "existing homepage background is reused");
@@ -354,7 +367,94 @@ test("view change during background creation pauses the new background instead o
   }
   assert.equal(callsNamed("destroyKawarp").length, 0);
   assert.ok(callsNamed("createKawarp").some(c => c.args[2] === "homepage"));
-  assert.ok(callsNamed("pauseKawarp").some(c => c.args[0] === "homepage"));
+  assert.ok(
+    callsNamed("pauseKawarp").some(c => c.args[0] === "homepage" && c.args[1]?.immediate === true)
+  );
+});
+
+test("playback pause/release uses the smooth global pause and resumes only the active view", async () => {
+  const env = await setupGradientTest({
+    page: "homepage",
+    alive: ["player", "homepage", "search"],
+    settings: { pauseOnInactive: true },
+  });
+  assert.equal(typeof globalThis.__playbackCallback, "function");
+
+  let mark = globalThis.__kawarpCalls.length;
+  globalThis.__isPlaying = false;
+  globalThis.__playbackCallback(false);
+  let delta = callsAfter(mark);
+  const pauses = delta.filter(c => c.name === "pauseKawarp");
+  assert.equal(pauses.length, 1);
+  assert.deepEqual(pauses[0].args, [], "global playback pause keeps the default smooth slowdown");
+
+  mark = globalThis.__kawarpCalls.length;
+  globalThis.__isPlaying = true;
+  globalThis.__playbackCallback(true);
+  delta = callsAfter(mark);
+  const resumes = delta.filter(c => c.name === "resumeKawarp");
+  assert.equal(resumes.length, 1);
+  assert.deepEqual(resumes[0].args, ["homepage"], "playback resume only resumes the active view");
+
+  env.showPage("player");
+  mark = globalThis.__kawarpCalls.length;
+  await gradientController.updateGradientSettings({ ...globalThis.__settings, pauseOnInactive: false });
+  delta = callsAfter(mark);
+  const toggleResumes = delta.filter(c => c.name === "resumeKawarp");
+  assert.equal(toggleResumes.length, 1);
+  assert.deepEqual(toggleResumes[0].args, ["player"], "disabling pauseOnInactive resumes only the active view");
+});
+
+test("enabling pauseOnInactive while music is paused uses the smooth global pause", async () => {
+  await setupGradientTest({
+    page: "player",
+    alive: ["player"],
+    settings: { pauseOnInactive: false },
+  });
+  globalThis.__isAudioInitialized = true;
+  globalThis.__isPlaying = false;
+  const mark = globalThis.__kawarpCalls.length;
+  await gradientController.updateGradientSettings({ ...globalThis.__settings, pauseOnInactive: true });
+  const pauses = callsAfter(mark).filter(c => c.name === "pauseKawarp");
+  assert.equal(pauses.length, 1);
+  assert.deepEqual(pauses[0].args, [], "global pause is smooth (no immediate option)");
+});
+
+test("checkAndUpdateGradient keeps the active view paused while pauseOnInactive is active and music is paused", async () => {
+  await setupGradientTest({
+    page: "player",
+    alive: ["player", "homepage"],
+    settings: { pauseOnInactive: true },
+  });
+  globalThis.__isPlaying = false;
+
+  await gradientController.checkAndUpdateGradient();
+  assert.equal(callsNamed("resumeKawarp").length, 0, "must not resume the active view while paused");
+  assert.ok(callsNamed("updateKawarpImage").some(c => c.args[0] === "player"));
+  const pauses = callsNamed("pauseKawarp");
+  assert.ok(pauses.some(c => c.args[0] === "homepage" && c.args[1]?.immediate === true));
+  assert.ok(!pauses.some(c => c.args[0] === "player"));
+
+  let mark = globalThis.__kawarpCalls.length;
+  globalThis.__isPlaying = true;
+  await gradientController.checkAndUpdateGradient();
+  let delta = callsAfter(mark);
+  assert.ok(delta.some(c => c.name === "resumeKawarp" && c.args[0] === "player"), "playing resumes active view");
+
+  await setupGradientTest({
+    page: "homepage",
+    alive: ["player"],
+    settings: { pauseOnInactive: true },
+  });
+  globalThis.__isPlaying = false;
+  mark = globalThis.__kawarpCalls.length;
+  await gradientController.checkAndUpdateGradient();
+  delta = callsAfter(mark);
+  assert.ok(delta.some(c => c.name === "createKawarp" && c.args[2] === "homepage"));
+  assert.ok(!delta.some(c => c.name === "resumeKawarp"));
+  const createdPause = delta.find(c => c.name === "pauseKawarp" && c.args[0] === "homepage");
+  assert.ok(createdPause, "newly created active view starts paused");
+  assert.notEqual(createdPause.args[1]?.immediate, true, "playback-driven pause is smooth");
 });
 
 class MockEventTarget {
@@ -760,70 +860,91 @@ const createKawarpFor = async (timers, targetSelector) => {
   return KawarpStub.instances.at(-1);
 };
 
-test("browse background only sets data-bls-browse-kawarp after the fade-in frame", async () => {
+test("browse background adds its per-view token only after the fade-in frame", async () => {
   const { document, timers } = setupEnvironment();
   try {
     const settings = makeSettings();
-    const task = kawarpManager.createKawarp(settings, makeMultipliers(), "homepage");
+    const attr = "data-bls-browse-kawarp";
+    const homepageTask = kawarpManager.createKawarp(settings, makeMultipliers(), "homepage");
     await timers.advance(100);
-    assert.equal(await task, true);
-
+    assert.equal(await homepageTask, true);
     const container = document.getElementById("better-lyrics-kawarp-homepage");
     assert.ok(container);
     assert.equal(
-      document.documentElement.hasAttribute("data-bls-browse-kawarp"),
-      false,
-      "attribute must not be set right after insertion, before the new background is visible"
+      document.documentElement.getAttribute(attr),
+      null,
+      "no browse token right after insertion, before the new background is visible"
     );
     assert.equal(container.style.opacity, "");
 
     await timers.advance(299);
-    assert.equal(document.documentElement.hasAttribute("data-bls-browse-kawarp"), false);
+    assert.equal(document.documentElement.getAttribute(attr), null);
     await timers.advance(1);
     assert.equal(
-      document.documentElement.hasAttribute("data-bls-browse-kawarp"),
-      false,
-      "still unset until the rAF fade callback runs"
+      document.documentElement.getAttribute(attr),
+      null,
+      "still no token until the rAF fade callback runs"
     );
     timers.flushRafs();
-    assert.equal(document.documentElement.hasAttribute("data-bls-browse-kawarp"), true);
+    assert.equal(document.documentElement.getAttribute(attr), "homepage");
     assert.equal(container.style.opacity, String(settings.kawarpOpacity));
+
+    const searchTask = kawarpManager.createKawarp(settings, makeMultipliers(), "search-page");
+    await timers.advance(100);
+    assert.equal(await searchTask, true);
+    assert.equal(
+      document.documentElement.getAttribute(attr),
+      "homepage",
+      "entering search must not disable its ::before fallback until its own background fades in"
+    );
+    await timers.advance(300);
+    timers.flushRafs();
+    assert.deepEqual(
+      [...new Set(document.documentElement.getAttribute(attr).split(/\s+/))].sort(),
+      ["homepage", "search"],
+      "both view tokens are kept"
+    );
   } finally {
     cleanupMain();
   }
 });
 
-test("destroying a browse background only removes data-bls-browse-kawarp when no browse background remains", async () => {
+test("destroying a browse background removes only its own token and clears the attribute when none remain", async () => {
   const { document, timers } = setupEnvironment();
   try {
     const settings = makeSettings();
+    const attr = "data-bls-browse-kawarp";
     const homepageTask = kawarpManager.createKawarp(settings, makeMultipliers(), "homepage");
     await timers.advance(100);
     assert.equal(await homepageTask, true);
     const searchTask = kawarpManager.createKawarp(settings, makeMultipliers(), "search-page");
-    await timers.advance(300);
+    await timers.advance(100);
     assert.equal(await searchTask, true);
+    await timers.advance(300);
     timers.flushRafs();
-    assert.equal(document.documentElement.hasAttribute("data-bls-browse-kawarp"), true);
+    assert.deepEqual(
+      [...new Set(document.documentElement.getAttribute(attr).split(/\s+/))].sort(),
+      ["homepage", "search"]
+    );
 
     kawarpManager.destroyKawarp("homepage");
     assert.equal(
-      document.documentElement.hasAttribute("data-bls-browse-kawarp"),
-      true,
-      "search background is still alive"
+      document.documentElement.getAttribute(attr),
+      "search",
+      "destroying homepage only removes its token"
     );
     kawarpManager.destroyKawarp("search");
     assert.equal(
-      document.documentElement.hasAttribute("data-bls-browse-kawarp"),
+      document.documentElement.hasAttribute(attr),
       false,
-      "no browse background remains"
+      "last token removes the attribute"
     );
   } finally {
     cleanupMain();
   }
 });
 
-test("pause stops the loop without releasing or hiding the canvas and resume restarts it", async () => {
+test("navigation pause stops the loop immediately without releasing or hiding the canvas and resume restarts it", async () => {
   const { document, timers } = setupEnvironment();
   try {
     const settings = makeSettings();
@@ -836,11 +957,11 @@ test("pause stops the loop without releasing or hiding the canvas and resume res
     assert.equal(container.style.opacity, String(settings.kawarpOpacity));
     assert.ok(instance.rendered >= 1);
 
-    kawarpManager.pauseKawarp("player");
+    kawarpManager.pauseKawarp("player", { immediate: true });
     assert.equal(instance.disposed, false, "pause must not dispose the instance");
     assert.equal(instance.canvas.parentNode, container, "canvas stays mounted");
     assert.equal(container.style.opacity, String(settings.kawarpOpacity), "pause must not hide the canvas");
-    assert.ok(instance.stopped >= 1, "pause must stop the render loop");
+    assert.ok(instance.stopped >= 1, "navigation pause must stop the render loop");
     assert.equal(instance.animationSpeed, 0);
 
     const rendersAfterPause = instance.rendered;
@@ -852,6 +973,41 @@ test("pause stops the loop without releasing or hiding the canvas and resume res
     timers.flushRafs();
     assert.ok(instance.animationSpeed > 0, "resume restores animation speed");
     assert.ok(instance.rendered > rendersAfterPause, "resume renders frames again");
+  } finally {
+    cleanupMain();
+  }
+});
+
+test("global pause keeps the smooth speed ramp before stopping", async () => {
+  const { document, timers } = setupEnvironment();
+  try {
+    const settings = makeSettings();
+    const instance = await createKawarpFor(timers, "player-page");
+    const container = document.getElementById("better-lyrics-kawarp-player");
+    assert.ok(container);
+    await timers.advance(300);
+    timers.flushRafs();
+    const initialSpeed = instance.animationSpeed;
+    const initialStopped = instance.stopped;
+    assert.ok(initialSpeed > 0);
+
+    kawarpManager.pauseKawarp("player");
+    assert.equal(instance.disposed, false);
+    assert.equal(instance.canvas.parentNode, container);
+    assert.equal(container.style.opacity, String(settings.kawarpOpacity));
+    assert.equal(instance.stopped, initialStopped, "smooth pause must not stop the loop immediately");
+
+    timers.flushRafs();
+    assert.ok(instance.animationSpeed > 0 && instance.animationSpeed < initialSpeed, "speed ramps down gradually");
+
+    for (let frame = 0; frame < 300 && instance.stopped === initialStopped; frame++) {
+      timers.flushRafs();
+    }
+    assert.ok(instance.stopped > initialStopped, "loop stops once the speed ramp reaches zero");
+    assert.equal(instance.animationSpeed, 0);
+    assert.equal(instance.disposed, false);
+    assert.equal(instance.canvas.parentNode, container);
+    assert.equal(container.style.opacity, String(settings.kawarpOpacity));
   } finally {
     cleanupMain();
   }

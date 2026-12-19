@@ -78,7 +78,7 @@ const handlePlaybackStateChange = (isPlaying: boolean): void => {
   logger.log("Playback state changed:", isPlaying ? "playing" : "paused");
 
   if (isPlaying) {
-    kawarpManager.resumeKawarp();
+    kawarpManager.resumeKawarp(getCurrentPageType());
     animatedArtManager.resumeAnimatedArt();
   } else {
     kawarpManager.pauseKawarp();
@@ -121,7 +121,9 @@ export const checkAndUpdateGradient = async (): Promise<void> => {
       kawarpManager.destroyKawarp();
       return;
     }
-    kawarpManager.setPlaybackPaused(!audioAnalysis.isPlaying());
+    const playing = audioAnalysis.isPlaying();
+    kawarpManager.setPlaybackPaused(!playing);
+    const playbackPausedWithPauseOnInactive = gradientSettings.pauseOnInactive && !playing;
     if (!gradientSettings.showOnBrowsePages) {
       kawarpManager.destroyKawarp("homepage");
       kawarpManager.destroyKawarp("search");
@@ -132,12 +134,15 @@ export const checkAndUpdateGradient = async (): Promise<void> => {
       ((pageType === "homepage" || pageType === "search") && gradientSettings.showOnBrowsePages);
     for (const other of ["player", "homepage", "search"]) {
       if (other !== location) {
-        kawarpManager.pauseKawarp(other);
+        kawarpManager.pauseKawarp(other, { immediate: true });
       }
     }
     if (!enabled) return;
-    if (kawarpManager.hasKawarp(location)) {
-      kawarpManager.resumeKawarp(location);
+    const hadKawarp = kawarpManager.hasKawarp(location);
+    if (hadKawarp) {
+      if (!playbackPausedWithPauseOnInactive) {
+        kawarpManager.resumeKawarp(location);
+      }
       await kawarpManager.updateKawarpImage(location);
     } else {
       await kawarpManager.createKawarp(gradientSettings, dynamicMultipliers, getTargetSelectorFromPageType(pageType));
@@ -148,6 +153,8 @@ export const checkAndUpdateGradient = async (): Promise<void> => {
     } else if (pageType !== "player" && !gradientSettings.showOnBrowsePages) {
       kawarpManager.destroyKawarp(location);
     } else if (getCurrentPageType() !== pageType) {
+      kawarpManager.pauseKawarp(location, { immediate: true });
+    } else if (!hadKawarp && playbackPausedWithPauseOnInactive) {
       kawarpManager.pauseKawarp(location);
     }
   };
@@ -218,7 +225,7 @@ export const updateGradientSettings = async (incomingSettings: GradientSettings)
     if (settings.pauseOnInactive && audioAnalysis.isAudioInitialized() && !audioAnalysis.isPlaying()) {
       kawarpManager.pauseKawarp();
     } else if (!settings.pauseOnInactive) {
-      kawarpManager.resumeKawarp();
+      kawarpManager.resumeKawarp(getCurrentPageType());
     }
   }
 

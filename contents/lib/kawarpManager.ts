@@ -1264,6 +1264,28 @@ const getAlbumArtUrl = (): string | null => {
   return null;
 };
 
+const BROWSE_KAWARP_ATTR = "data-bls-browse-kawarp";
+
+const readBrowseKawarpTokens = (): string[] => {
+  const value = document.documentElement.getAttribute(BROWSE_KAWARP_ATTR);
+  return value ? value.split(/\s+/).filter(Boolean) : [];
+};
+
+const addBrowseKawarpToken = (location: string): void => {
+  const tokens = readBrowseKawarpTokens();
+  if (!tokens.includes(location)) tokens.push(location);
+  document.documentElement.setAttribute(BROWSE_KAWARP_ATTR, tokens.join(" "));
+};
+
+const removeBrowseKawarpToken = (location: string): void => {
+  const tokens = readBrowseKawarpTokens().filter(token => token !== location);
+  if (tokens.length === 0) {
+    document.documentElement.removeAttribute(BROWSE_KAWARP_ATTR);
+    return;
+  }
+  document.documentElement.setAttribute(BROWSE_KAWARP_ATTR, tokens.join(" "));
+};
+
 export const createKawarp = async (
   settings: GradientSettings,
   multipliers: DynamicMultipliers,
@@ -1453,7 +1475,7 @@ export const createKawarp = async (
     requestAnimationFrame(() => {
       if (state.container) {
         state.container.style.opacity = String(isVideoMode(state) ? settings.videoOpacity : settings.kawarpOpacity);
-        if (isBrowsePage) document.documentElement.setAttribute("data-bls-browse-kawarp", "");
+        if (isBrowsePage) addBrowseKawarpToken(location);
       }
       if (state.backdrop) {
         state.backdrop.style.opacity = "1";
@@ -1546,14 +1568,7 @@ export const destroyKawarp = (location?: string): void => {
 
     kawarps.delete(location);
     if (location === "homepage" || location === "search") {
-      const hasLiveBrowseKawarp = Array.from(kawarps.entries()).some(
-        ([entryLocation, entryState]) =>
-          (entryLocation === "homepage" || entryLocation === "search") &&
-          (entryState.instance !== null || entryState.contextReleased)
-      );
-      if (!hasLiveBrowseKawarp) {
-        document.documentElement.removeAttribute("data-bls-browse-kawarp");
-      }
+      removeBrowseKawarpToken(location);
     }
     if (!Array.from(kawarps.values()).some(state => state.instance || state.contextReleased)) {
       stopVideoWatcher();
@@ -1774,22 +1789,32 @@ export const cleanupOrphanedKawarps = (): void => {
   logger.log("Cleaned up orphaned kawarps:", existingKawarps.length);
 };
 
-export const pauseKawarp = (location?: string): void => {
+export const pauseKawarp = (location?: string, options: { immediate?: boolean } = {}): void => {
   const pauseForLocation = (loc: string) => {
     const state = kawarps.get(loc);
     if (!state || (!state.instance && !state.contextReleased) || state.isPaused) return;
 
     state.isPaused = true;
     state.targetSpeed = 0;
-    state.currentSpeed = 0;
-    if (!state.instance) return;
-
-    if (state.speedAnimationId !== null) {
-      cancelAnimationFrame(state.speedAnimationId);
-      state.speedAnimationId = null;
+    if (!state.instance) {
+      state.currentSpeed = 0;
+      return;
     }
-    state.instance.animationSpeed = 0;
-    stopKawarpLoop(state);
+
+    if (options.immediate) {
+      state.currentSpeed = 0;
+      if (state.speedAnimationId !== null) {
+        cancelAnimationFrame(state.speedAnimationId);
+        state.speedAnimationId = null;
+      }
+      state.instance.animationSpeed = 0;
+      stopKawarpLoop(state);
+      return;
+    }
+
+    if (state.speedAnimationId === null) {
+      state.speedAnimationId = requestAnimationFrame(() => animateSpeed(state));
+    }
   };
 
   if (location) {
