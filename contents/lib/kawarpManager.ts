@@ -302,8 +302,13 @@ export const applyArtworkBrightness = (state: KawarpState, transitionMs?: number
   }
 };
 
-const loadArtwork = async (state: KawarpState, instance: Kawarp, url: string): Promise<void> => {
-  instance.transitionDuration = state.lastSettings?.kawarpTransitionDuration ?? 1000;
+const loadArtwork = async (
+  state: KawarpState,
+  instance: Kawarp,
+  url: string,
+  transitionDurationMs?: number
+): Promise<void> => {
+  instance.transitionDuration = transitionDurationMs ?? state.lastSettings?.kawarpTransitionDuration ?? 1000;
   const [, highlightLuminance] = await Promise.all([loadImageSafely(instance, url), measureArtworkHighlight(url)]);
   if (state.instance !== instance || state.videoMode) return;
   state.highlightLuminance = highlightLuminance;
@@ -1592,7 +1597,12 @@ const processQueuedImage = (state: KawarpState, location: string): void => {
   void processImageTransition(state, queuedImageUrl, location);
 };
 
-const processImageTransition = async (state: KawarpState, imageUrl: string, location: string): Promise<void> => {
+const processImageTransition = async (
+  state: KawarpState,
+  imageUrl: string,
+  location: string,
+  options: { instant?: boolean } = {}
+): Promise<void> => {
   // Loading artwork would replace the video; leaveVideoMode restores the current artwork instead.
   if (!state.instance || !state.container || state.videoMode || state.contextReleased) return;
 
@@ -1606,11 +1616,19 @@ const processImageTransition = async (state: KawarpState, imageUrl: string, loca
 
   try {
     const instance = state.instance;
-    await loadArtwork(state, instance, imageUrl);
+    await loadArtwork(state, instance, imageUrl, options.instant ? 0 : undefined);
     if (state.instance !== instance) return;
     state.currentImageUrl = imageUrl;
     lastKnownImageUrl = imageUrl;
     logger.log(`Updated kawarp image for ${location}:`, imageUrl);
+    if (options.instant) {
+      state.transitionTimeoutId = null;
+      instance.transitionDuration = transitionDuration;
+      instance.renderFrame();
+      state.isTransitioning = false;
+      processQueuedImage(state, location);
+      return;
+    }
   } catch (error) {
     logger.error("Failed to update kawarp image:", error);
     state.isTransitioning = false;
@@ -1625,7 +1643,10 @@ const processImageTransition = async (state: KawarpState, imageUrl: string, loca
   }, transitionDuration);
 };
 
-export const updateKawarpImage = async (location: string = "player"): Promise<void> => {
+export const updateKawarpImage = async (
+  location: string = "player",
+  options: { instant?: boolean } = {}
+): Promise<void> => {
   const state = getKawarpState(location);
 
   if (!state.container || (!state.instance && !state.contextReleased)) return;
@@ -1649,7 +1670,7 @@ export const updateKawarpImage = async (location: string = "player"): Promise<vo
     return;
   }
 
-  await processImageTransition(state, albumArtUrl, location);
+  await processImageTransition(state, albumArtUrl, location, options);
 };
 
 export const updateKawarpSpeed = (

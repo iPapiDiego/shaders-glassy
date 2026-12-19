@@ -128,6 +128,7 @@ const kawarpStubUrl = moduleUrl(`
       this.options = { ...options };
       this.disposed = false;
       this.loadedUrls = [];
+      this.loadTransitionDurations = [];
       this.rendered = 0;
       this.started = 0;
       this.stopped = 0;
@@ -142,6 +143,7 @@ const kawarpStubUrl = moduleUrl(`
     }
     async loadImage(url) {
       this.loadedUrls.push(url);
+      this.loadTransitionDurations.push(this.transitionDuration);
     }
     loadVideo() {}
     unloadVideo() {
@@ -313,6 +315,21 @@ test("switching player -> homepage -> player pauses/resumes backgrounds instead 
   assert.ok(delta.some(c => c.name === "resumeKawarp" && c.args[0] === "homepage"), "previously paused homepage resumes");
   assert.ok(delta.some(c => c.name === "updateKawarpImage" && c.args[0] === "homepage"));
   assert.equal(delta.filter(c => c.name === "createKawarp").length, 0, "existing homepage background is reused");
+});
+
+test("changing the song with player active refreshes paused backgrounds instantly", async () => {
+  await setupGradientTest({ page: "player", alive: ["player", "homepage"] });
+
+  await gradientController.checkAndUpdateGradient();
+  const updates = callsNamed("updateKawarpImage");
+  const playerUpdate = updates.find(c => c.args[0] === "player");
+  assert.ok(playerUpdate, "the active player background still updates normally");
+  assert.notEqual(playerUpdate.args[1]?.instant, true, "the active view keeps its normal transition");
+
+  const homepageUpdate = updates.find(c => c.args[0] === "homepage");
+  assert.ok(homepageUpdate, "the paused homepage background receives the new artwork too");
+  assert.equal(homepageUpdate.args[1]?.instant, true, "the paused background loads it without a transition");
+  assert.ok(!updates.some(c => c.args[0] === "search"), "views without a background are skipped");
 });
 
 test("showOnBrowsePages=false destroys homepage and search but keeps the player background alive", async () => {
@@ -1061,6 +1078,54 @@ test("resume clears the pause even when the view is not yet reported visible aga
     assert.ok(
       instance.started > startedBefore,
       "becoming visible starts the loop because resume cleared the pause"
+    );
+  } finally {
+    cleanupMain();
+  }
+});
+
+test("instant artwork update on a paused background loads without a transition and leaves none pending", async () => {
+  const { document, timers } = setupEnvironment();
+  try {
+    const settings = makeSettings();
+    const instance = await createKawarpFor(timers, "homepage");
+    await timers.advance(300);
+    timers.flushRafs();
+    kawarpManager.pauseKawarp("homepage", { immediate: true });
+
+    const rendersBefore = instance.rendered;
+    document._songImage.src = "https://example.com/art-2.jpg";
+    await kawarpManager.updateKawarpImage("homepage", { instant: true });
+
+    assert.equal(instance.loadedUrls.at(-1), "https://example.com/art-2.jpg");
+    assert.equal(
+      instance.loadTransitionDurations.at(-1),
+      0,
+      "the paused background loads the new artwork with transitionDuration 0"
+    );
+    assert.equal(
+      instance.transitionDuration,
+      settings.kawarpTransitionDuration,
+      "the settings transition duration is restored after the instant load"
+    );
+    assert.ok(instance.rendered > rendersBefore, "a frame is rendered so the paused canvas already shows it");
+
+    document._songImage.src = "https://example.com/art-3.jpg";
+    await kawarpManager.updateKawarpImage("homepage", { instant: true });
+    assert.equal(
+      instance.loadedUrls.at(-1),
+      "https://example.com/art-3.jpg",
+      "a second update loads immediately: no transition is left pending"
+    );
+
+    const loadsBeforeReturn = instance.loadedUrls.length;
+    kawarpManager.resumeKawarp("homepage");
+    await kawarpManager.updateKawarpImage("homepage");
+    await timers.advance(settings.kawarpTransitionDuration);
+    assert.equal(
+      instance.loadedUrls.length,
+      loadsBeforeReturn,
+      "returning to the view finds the artwork current and starts no delayed transition"
     );
   } finally {
     cleanupMain();

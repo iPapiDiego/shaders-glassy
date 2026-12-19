@@ -135,6 +135,9 @@ export const checkAndUpdateGradient = async (): Promise<void> => {
     for (const other of ["player", "homepage", "search"]) {
       if (other !== location) {
         kawarpManager.pauseKawarp(other, { immediate: true });
+        if (kawarpManager.hasKawarp(other)) {
+          void kawarpManager.updateKawarpImage(other, { instant: true });
+        }
       }
     }
     if (!enabled) return;
