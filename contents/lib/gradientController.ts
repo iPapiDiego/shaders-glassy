@@ -117,27 +117,38 @@ let gradientUpdateQueue: Promise<void> = Promise.resolve();
 export const checkAndUpdateGradient = async (): Promise<void> => {
   await enforceThemeLock();
   const update = async (): Promise<void> => {
-    if (!gradientSettings.enabled) return;
+    if (!gradientSettings.enabled) {
+      kawarpManager.destroyKawarp();
+      return;
+    }
     kawarpManager.setPlaybackPaused(!audioAnalysis.isPlaying());
+    if (!gradientSettings.showOnBrowsePages) {
+      kawarpManager.destroyKawarp("homepage");
+      kawarpManager.destroyKawarp("search");
+    }
     const pageType = getCurrentPageType();
     const location = pageType;
     const enabled = pageType === "player" ||
       ((pageType === "homepage" || pageType === "search") && gradientSettings.showOnBrowsePages);
     for (const other of ["player", "homepage", "search"]) {
-      if (!enabled || other !== location) {
-        kawarpManager.destroyKawarp(other);
+      if (other !== location) {
+        kawarpManager.pauseKawarp(other);
       }
     }
-    if (!enabled || pageType === "other") return;
+    if (!enabled) return;
     if (kawarpManager.hasKawarp(location)) {
+      kawarpManager.resumeKawarp(location);
       await kawarpManager.updateKawarpImage(location);
     } else {
       await kawarpManager.createKawarp(gradientSettings, dynamicMultipliers, getTargetSelectorFromPageType(pageType));
     }
     // Navigation or settings can change while artwork and the target are loading.
-    if (!gradientSettings.enabled || getCurrentPageType() !== pageType ||
-        (pageType !== "player" && !gradientSettings.showOnBrowsePages)) {
+    if (!gradientSettings.enabled) {
+      kawarpManager.destroyKawarp();
+    } else if (pageType !== "player" && !gradientSettings.showOnBrowsePages) {
       kawarpManager.destroyKawarp(location);
+    } else if (getCurrentPageType() !== pageType) {
+      kawarpManager.pauseKawarp(location);
     }
   };
   const pending = gradientUpdateQueue.then(update, update);

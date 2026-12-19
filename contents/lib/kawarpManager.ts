@@ -1387,7 +1387,6 @@ export const createKawarp = async (
 
   targetElement.insertBefore(state.backdrop, targetElement.firstChild);
   targetElement.insertBefore(state.container, state.backdrop.nextSibling);
-  if (isBrowsePage) document.documentElement.setAttribute("data-bls-browse-kawarp", "");
 
   const dynamicSpeed = settings.kawarpAnimationSpeed * multipliers.speedMultiplier;
 
@@ -1454,6 +1453,7 @@ export const createKawarp = async (
     requestAnimationFrame(() => {
       if (state.container) {
         state.container.style.opacity = String(isVideoMode(state) ? settings.videoOpacity : settings.kawarpOpacity);
+        if (isBrowsePage) document.documentElement.setAttribute("data-bls-browse-kawarp", "");
       }
       if (state.backdrop) {
         state.backdrop.style.opacity = "1";
@@ -1546,7 +1546,14 @@ export const destroyKawarp = (location?: string): void => {
 
     kawarps.delete(location);
     if (location === "homepage" || location === "search") {
-      document.documentElement.removeAttribute("data-bls-browse-kawarp");
+      const hasLiveBrowseKawarp = Array.from(kawarps.entries()).some(
+        ([entryLocation, entryState]) =>
+          (entryLocation === "homepage" || entryLocation === "search") &&
+          (entryState.instance !== null || entryState.contextReleased)
+      );
+      if (!hasLiveBrowseKawarp) {
+        document.documentElement.removeAttribute("data-bls-browse-kawarp");
+      }
     }
     if (!Array.from(kawarps.values()).some(state => state.instance || state.contextReleased)) {
       stopVideoWatcher();
@@ -1769,19 +1776,20 @@ export const cleanupOrphanedKawarps = (): void => {
 
 export const pauseKawarp = (location?: string): void => {
   const pauseForLocation = (loc: string) => {
-    const state = getKawarpState(loc);
-    if ((!state.instance && !state.contextReleased) || state.isPaused) return;
+    const state = kawarps.get(loc);
+    if (!state || (!state.instance && !state.contextReleased) || state.isPaused) return;
 
     state.isPaused = true;
     state.targetSpeed = 0;
-    if (!state.instance) {
-      state.currentSpeed = 0;
-      return;
-    }
+    state.currentSpeed = 0;
+    if (!state.instance) return;
 
-    if (state.speedAnimationId === null) {
-      state.speedAnimationId = requestAnimationFrame(() => animateSpeed(state));
+    if (state.speedAnimationId !== null) {
+      cancelAnimationFrame(state.speedAnimationId);
+      state.speedAnimationId = null;
     }
+    state.instance.animationSpeed = 0;
+    stopKawarpLoop(state);
   };
 
   if (location) {
@@ -1795,8 +1803,8 @@ export const pauseKawarp = (location?: string): void => {
 
 export const resumeKawarp = (location?: string): void => {
   const resumeForLocation = (loc: string) => {
-    const state = getKawarpState(loc);
-    if ((!state.instance && !state.contextReleased) || !state.isVisible || !state.isPaused) return;
+    const state = kawarps.get(loc);
+    if (!state || (!state.instance && !state.contextReleased) || !state.isPaused) return;
 
     state.isPaused = false;
     syncKawarpLoop(state, loc);
