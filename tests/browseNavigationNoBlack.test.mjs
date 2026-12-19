@@ -1264,6 +1264,27 @@ test("getAlbumArtUrl falls back from player bar to #blyrics-img, native image an
   }
 });
 
+test("getAlbumArtUrl uses the player bar thumbnail URL even while it is still loading", async () => {
+  const { document, timers } = setupEnvironment();
+  try {
+    const instance = await createKawarpFor(timers, "homepage");
+    document._playerBarThumb = {
+      src: "https://lh3.googleusercontent.com/abc=w60-h60-l90-rj",
+      naturalHeight: 0,
+    };
+    document._blyricsImg = { src: "https://example.com/old-blyrics.jpg", naturalHeight: 100 };
+    document._songImage = { src: "https://example.com/old-native.jpg", naturalHeight: 100 };
+    await kawarpManager.updateKawarpImage("homepage", { instant: true });
+    assert.equal(
+      instance.loadedUrls.at(-1),
+      "https://lh3.googleusercontent.com/abc=w544-h544-l90-rj",
+      "the player bar URL is preferred and enlarged without waiting for naturalHeight"
+    );
+  } finally {
+    cleanupMain();
+  }
+});
+
 test("Navigation API URL changes trigger gradient updates and video retries", async () => {
   const { window, timers } = setupEnvironment();
   window.navigation = new MockEventTarget();

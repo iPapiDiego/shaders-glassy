@@ -1248,8 +1248,11 @@ const resolveImageUrl = (url: string): Promise<string> => {
   });
 };
 
+const hasUsableSrc = (image: HTMLImageElement | null): image is HTMLImageElement =>
+  !!image && !!image.src && !image.src.startsWith("data:");
+
 const isUsableAlbumArtImage = (image: HTMLImageElement | null): image is HTMLImageElement =>
-  !!image && !!image.src && !image.src.startsWith("data:") && image.naturalHeight > 0;
+  hasUsableSrc(image) && image.naturalHeight > 0;
 
 const enlargeGoogleArtworkUrl = (src: string): string => {
   try {
@@ -1267,7 +1270,7 @@ const getAlbumArtUrl = (): string | null => {
   const playerBarThumbnail = document.querySelector(
     `${PLAYER_BAR_THUMBNAIL_CONTAINER_SELECTOR} img`
   ) as HTMLImageElement | null;
-  if (isUsableAlbumArtImage(playerBarThumbnail)) {
+  if (hasUsableSrc(playerBarThumbnail)) {
     const hqFallback = getHqFallbackUrl(playerBarThumbnail.src);
     return hqFallback ?? enlargeGoogleArtworkUrl(playerBarThumbnail.src);
   }
