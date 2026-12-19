@@ -152,6 +152,9 @@ export const stopAudioAnalysis = (): void => {
   postAudioMessage({ type: "bls-audio-stop" });
 };
 
+const isElementPlaying = (element: HTMLMediaElement | null): boolean =>
+  element !== null && !element.paused && !element.ended && element.readyState > 2;
+
 export const checkAndReconnectElement = (): void => {
   const element = currentElement();
   if (element) bindListenersTo(element);
@@ -166,6 +169,11 @@ export const setPlaybackStateCallback = (callback: ((isPlaying: boolean) => void
 };
 
 export const isPlaying = (): boolean => {
-  const element = state.element ?? currentElement();
-  return element ? !element.paused : false;
+  const saved = state.element;
+  if (saved && saved.isConnected) return isElementPlaying(saved);
+  const element = currentElement();
+  if (!element) return false;
+  bindListenersTo(element);
+  if (state.isInitialized) postAudioMessage({ type: "bls-audio-reconnect" });
+  return isElementPlaying(element);
 };

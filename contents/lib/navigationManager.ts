@@ -38,7 +38,9 @@ let videoObserver: MutationObserver | null = null;
 let waitForSongImageTimeoutId: number | null = null;
 let navigationRetryTimeoutId: NodeJS.Timeout | null = null;
 
-let debouncedUpdate: UpdateCallback | null = null;
+let debouncedUpdate: ((delayMs?: number) => void) | null = null;
+const NAVIGATION_DEBOUNCE_MS = 300;
+const SONG_DEBOUNCE_MS = 60;
 let onNavigationChange: NavigationCallback | null = null;
 let visibilityChangeCallback: ((visible: boolean) => void) | null = null;
 let visibilityPollInterval: NodeJS.Timeout | null = null;
@@ -56,7 +58,7 @@ export const initialize = (updateCallback: UpdateCallback, navigationChangeCallb
   let processingStartedAt = 0;
   const PROCESSING_WATCHDOG_MS = 30000;
 
-  debouncedUpdate = () => {
+  debouncedUpdate = (delayMs: number = NAVIGATION_DEBOUNCE_MS) => {
     if (isProcessing) {
       if (Date.now() - processingStartedAt > PROCESSING_WATCHDOG_MS) {
         logger.error("debouncedUpdate stuck for >30s, force-resetting");
@@ -79,7 +81,7 @@ export const initialize = (updateCallback: UpdateCallback, navigationChangeCallb
           debouncedUpdate?.();
         }
       });
-    }, 300);
+    }, delayMs);
   };
 
   onNavigationChange = navigationChangeCallback ?? null;
@@ -104,7 +106,7 @@ const setupSongImageObserver = (): void => {
       const target = mutation.target;
       if (!(target instanceof Element)) continue;
       if (!target.closest(`${SONG_IMAGE_CONTAINER_SELECTOR}, ${PLAYER_BAR_THUMBNAIL_CONTAINER_SELECTOR}`)) continue;
-      debouncedUpdate?.();
+      debouncedUpdate?.(SONG_DEBOUNCE_MS);
       return;
     }
   });
@@ -138,14 +140,14 @@ const setupNavigationListener = (): void => {
 
       checkAndReconnectElement();
       onNavigationChange?.();
-      debouncedUpdate?.();
+      debouncedUpdate?.(SONG_DEBOUNCE_MS);
 
       if (navigationRetryTimeoutId) {
         clearTimeout(navigationRetryTimeoutId);
       }
       navigationRetryTimeoutId = setTimeout(() => {
         logger.log("Navigation retry - checking for updated album art");
-        debouncedUpdate?.();
+        debouncedUpdate?.(SONG_DEBOUNCE_MS);
         navigationRetryTimeoutId = null;
       }, 1500);
     }
