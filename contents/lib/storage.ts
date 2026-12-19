@@ -29,7 +29,13 @@ interface LegacySettings {
 
 export const loadGradientSettings = async (): Promise<GradientSettings> => {
   try {
-    const storedSettings = await storage.get<GradientSettings & LegacySettings>(GRADIENT_SETTINGS_STORAGE_KEY);
+    let storedSettings = await storage.get<GradientSettings & LegacySettings>(GRADIENT_SETTINGS_STORAGE_KEY);
+    const browseDefaultMigrated = await storage.get<boolean>("showOnBrowsePagesDefaultV2");
+    if (browseDefaultMigrated == null) {
+      storedSettings = { ...DEFAULT_GRADIENT_SETTINGS, ...storedSettings, showOnBrowsePages: true };
+      await storage.set(GRADIENT_SETTINGS_STORAGE_KEY, storedSettings);
+      await storage.set("showOnBrowsePagesDefaultV2", true);
+    }
     if (storedSettings) {
       const {
         showOnHomepage,
