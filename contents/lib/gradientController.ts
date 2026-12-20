@@ -270,7 +270,9 @@ export const startAudioIfEnabled = (): void => {
 };
 
 export const hasActiveEffect = (): boolean => {
-  return kawarpManager.hasKawarp("player");
+  const pageType = getCurrentPageType();
+  if (pageType === "other") return false;
+  return kawarpManager.hasKawarp(pageType);
 };
 
 export const cleanup = (): void => {

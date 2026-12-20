@@ -46,6 +46,9 @@ const initializeApp = async (): Promise<void> => {
   audioAnalysis.initializeAudioAnalysis(settings.showLogs);
 
   setTimeout(async () => {
+    navigationManager.initialize(gradientController.checkAndUpdateGradient);
+    navigationManager.setVisibilityChangeCallback(kawarpManager.syncRenderVisibility);
+
     await gradientController.checkAndUpdateGradient();
 
     for (let retries = 10; retries > 0; retries--) {
@@ -62,9 +65,6 @@ const initializeApp = async (): Promise<void> => {
     }
 
     gradientController.startAudioIfEnabled();
-
-    navigationManager.initialize(gradientController.checkAndUpdateGradient);
-    navigationManager.setVisibilityChangeCallback(kawarpManager.syncRenderVisibility);
 
     pipManager.initialize({
       getSettings: gradientController.getSettings,

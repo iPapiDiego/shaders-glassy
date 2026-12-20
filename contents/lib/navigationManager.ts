@@ -37,8 +37,10 @@ let playerPageObserver: MutationObserver | null = null;
 let videoObserver: MutationObserver | null = null;
 let waitForSongImageTimeoutId: number | null = null;
 let navigationRetryTimeoutId: NodeJS.Timeout | null = null;
+let waitForPlayerPageTimeoutId: number | null = null;
 
 let debouncedUpdate: ((delayMs?: number) => void) | null = null;
+let immediateUpdate: (() => void) | null = null;
 const NAVIGATION_DEBOUNCE_MS = 300;
 const SONG_DEBOUNCE_MS = 60;
 let onNavigationChange: NavigationCallback | null = null;
@@ -85,6 +87,11 @@ export const initialize = (updateCallback: UpdateCallback, navigationChangeCallb
   };
 
   onNavigationChange = navigationChangeCallback ?? null;
+  immediateUpdate = () => {
+    Promise.resolve(updateCallback()).catch(error => {
+      logger.error("Immediate gradient update failed:", error);
+    });
+  };
 
   setupSongImageObserver();
   setupNavigationListener();
@@ -213,41 +220,67 @@ const setupVideoPlayListener = (): void => {
   }
 };
 
+const isPlayerPageOpen = (): boolean => {
+  const layout = document.querySelector("ytmusic-app-layout");
+  const playerState = layout?.getAttribute("player-ui-state");
+  return (
+    !!document.getElementById("player-page") &&
+    (!!layout?.hasAttribute("player-page-open") ||
+      playerState === "PLAYER_PAGE_OPEN" ||
+      playerState === "FULLSCREEN")
+  );
+};
+
 const setupPlayerPageObserver = (): void => {
   playerPageObserver = new MutationObserver(mutations => {
     for (const mutation of mutations) {
       if (mutation.type === "attributes" && mutation.target instanceof Element && mutation.target.matches("ytmusic-app-layout")) {
-        debouncedUpdate?.();
+        if (isPlayerPageOpen()) immediateUpdate?.();
+        else debouncedUpdate?.();
         break;
       }
       if (mutation.type === "childList") {
         const addedPlayerPage = Array.from(mutation.addedNodes).some(
-          node => node instanceof Element && node.id === "player-page"
+          node => node instanceof Element && (node.id === "player-page" || Boolean(node.querySelector?.("#player-page")))
         );
         const removedPlayerPage = Array.from(mutation.removedNodes).some(
-          node => node instanceof Element && node.id === "player-page"
+          node => node instanceof Element && (node.id === "player-page" || Boolean(node.querySelector?.("#player-page")))
         );
 
         if (addedPlayerPage || removedPlayerPage) {
-          debouncedUpdate?.();
+          if (isPlayerPageOpen()) immediateUpdate?.();
+          else debouncedUpdate?.();
           break;
         }
       }
     }
   });
 
-  const ytdAppElement = document.querySelector("ytmusic-app");
-  if (ytdAppElement) {
-    playerPageObserver.observe(ytdAppElement, {
+  const attachObserver = () => {
+    waitForPlayerPageTimeoutId = null;
+    const ytdAppElement = document.querySelector("ytmusic-app");
+    if (!ytdAppElement) {
+      waitForPlayerPageTimeoutId = window.setTimeout(attachObserver, 1000);
+      return;
+    }
+    playerPageObserver?.observe(ytdAppElement, {
       childList: true,
       subtree: false,
     });
     const layout = ytdAppElement.querySelector("ytmusic-app-layout");
-    if (layout) playerPageObserver.observe(layout, {
-      attributes: true,
-      attributeFilter: ["player-page-open", "player-ui-state"],
-    });
-  }
+    if (layout) {
+      playerPageObserver?.observe(layout, {
+        attributes: true,
+        attributeFilter: ["player-page-open", "player-ui-state"],
+        childList: true,
+        subtree: false,
+      });
+    } else {
+      waitForPlayerPageTimeoutId = window.setTimeout(attachObserver, 1000);
+    }
+  };
+
+  attachObserver();
 };
 
 const setupVisibilityHandler = (): void => {
@@ -323,6 +356,11 @@ export const cleanup = (): void => {
     waitForSongImageTimeoutId = null;
   }
 
+  if (waitForPlayerPageTimeoutId !== null) {
+    clearTimeout(waitForPlayerPageTimeoutId);
+    waitForPlayerPageTimeoutId = null;
+  }
+
   if (songImageObserver) {
     songImageObserver.disconnect();
     songImageObserver = null;
@@ -339,6 +377,7 @@ export const cleanup = (): void => {
   }
 
   debouncedUpdate = null;
+  immediateUpdate = null;
   onNavigationChange = null;
   visibilityChangeCallback = null;
 };

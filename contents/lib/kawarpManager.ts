@@ -45,6 +45,7 @@ interface KawarpState {
   scaleAnimationId: number | null;
   currentSpeed: number;
   targetSpeed: number;
+  speedBeforePause: number;
   speedAnimationId: number | null;
   isPaused: boolean;
   highlightLuminance: number | null;
@@ -91,6 +92,7 @@ const createEmptyState = (): KawarpState => ({
   scaleAnimationId: null,
   currentSpeed: 1,
   targetSpeed: 1,
+  speedBeforePause: 1,
   speedAnimationId: null,
   isPaused: false,
   highlightLuminance: null,
@@ -302,14 +304,54 @@ export const applyArtworkBrightness = (state: KawarpState, transitionMs?: number
   }
 };
 
+const ARTWORK_PRELOAD_TIMEOUT_MS = 2000;
+
+interface PreparedArtwork {
+  rawUrl: string;
+  url: string;
+  highlightLuminance: Promise<number | null>;
+}
+
+const preloadArtworkImage = (url: string): Promise<void> =>
+  new Promise(resolve => {
+    if (typeof Image === "undefined") {
+      resolve();
+      return;
+    }
+    const img = new Image();
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const finish = (): void => {
+      if (settled) return;
+      settled = true;
+      if (timer !== null) clearTimeout(timer);
+      resolve();
+    };
+    timer = setTimeout(finish, ARTWORK_PRELOAD_TIMEOUT_MS);
+    img.onload = finish;
+    img.onerror = finish;
+    img.src = url;
+  });
+
+// Resolve, preload and measure the artwork while the target page is still settling.
+const prepareArtwork = async (rawUrl: string): Promise<PreparedArtwork> => {
+  const url = await resolveImageUrl(rawUrl);
+  const highlightLuminance = measureArtworkHighlight(url).catch(() => null);
+  // Cache warming only: never block the first fade on the preload request.
+  void preloadArtworkImage(url);
+  return { rawUrl, url, highlightLuminance };
+};
+
 const loadArtwork = async (
   state: KawarpState,
   instance: Kawarp,
   url: string,
-  transitionDurationMs?: number
+  transitionDurationMs?: number,
+  preparedHighlight?: Promise<number | null>
 ): Promise<void> => {
   instance.transitionDuration = transitionDurationMs ?? state.lastSettings?.kawarpTransitionDuration ?? 1000;
-  const [, highlightLuminance] = await Promise.all([loadImageSafely(instance, url), measureArtworkHighlight(url)]);
+  const highlightPromise = preparedHighlight ?? measureArtworkHighlight(url).catch(() => null);
+  const [, highlightLuminance] = await Promise.all([loadImageSafely(instance, url), highlightPromise]);
   if (state.instance !== instance || state.videoMode) return;
   state.highlightLuminance = highlightLuminance;
   applyArtworkBrightness(state);
@@ -1202,29 +1244,114 @@ const getTargetElement = (targetSelector: string): Element | null => {
   return document.getElementById("browse-page");
 };
 
+const PLAYER_READY_STABILITY_MS = 1000;
+const PLAYER_READY_POLL_MS = 16;
+
+interface TargetRectSnapshot {
+  top: number;
+  left: number;
+  width: number;
+  height: number;
+}
+
+const sameTargetRect = (a: TargetRectSnapshot | null, b: TargetRectSnapshot | null): boolean =>
+  !!a && !!b && a.top === b.top && a.left === b.left && a.width === b.width && a.height === b.height;
+
+const readTargetRect = (target: Element | null): TargetRectSnapshot | null => {
+  if (!target || target.children.length === 0) return null;
+  if (typeof target.getBoundingClientRect !== "function") {
+    return { top: 0, left: 0, width: 0, height: 0 };
+  }
+  const rect = target.getBoundingClientRect();
+  return { top: rect.top, left: rect.left, width: rect.width, height: rect.height };
+};
+
+const waitForPlayerTargetStable = (maxWaitMs: number = PLAYER_READY_STABILITY_MS): Promise<boolean> =>
+  new Promise(resolve => {
+    let finished = false;
+    let previousRect: TargetRectSnapshot | null = null;
+    let rafId: number | null = null;
+    let sampleTimerId: ReturnType<typeof setTimeout> | null = null;
+    let capTimerId: ReturnType<typeof setTimeout> | null = null;
+
+    const finish = (value: boolean): void => {
+      if (finished) return;
+      finished = true;
+      if (capTimerId !== null) clearTimeout(capTimerId);
+      if (sampleTimerId !== null) clearTimeout(sampleTimerId);
+      if (rafId !== null) {
+        if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      resolve(value);
+    };
+
+    const scheduleSample = (): void => {
+      if (finished) return;
+      if ((document.visibilityState ?? "visible") !== "visible" || isHostSurfaceDetached(document)) {
+        sampleTimerId = setTimeout(() => {
+          sampleTimerId = null;
+          sample();
+        }, PLAYER_READY_POLL_MS);
+        return;
+      }
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        sample();
+      });
+    };
+
+    const sample = (): void => {
+      if (finished) return;
+      const rect = readTargetRect(getTargetElement("player-page"));
+      if (rect && sameTargetRect(previousRect, rect)) {
+        finish(true);
+        return;
+      }
+      previousRect = rect;
+      scheduleSample();
+    };
+
+    capTimerId = setTimeout(() => {
+      const target = getTargetElement("player-page");
+      finish(!!target && target.children.length > 0);
+    }, maxWaitMs);
+
+    scheduleSample();
+  });
+
 const waitForTargetReady = async (targetSelector: string, maxWaitMs: number = 5000): Promise<boolean> => {
+  const isPlayer = targetSelector === "player-page";
   const target = getTargetElement(targetSelector);
   const hasContent = target && target.children.length > 0;
 
   if (hasContent) {
-    const delay = targetSelector === "player-page" ? 1000 : 100;
-    await new Promise(resolve => setTimeout(resolve, delay));
+    if (isPlayer) return waitForPlayerTargetStable(PLAYER_READY_STABILITY_MS);
+    await new Promise(resolve => setTimeout(resolve, 100));
     return true;
   }
 
   return new Promise(resolve => {
+    let settled = false;
     const timeout = setTimeout(() => {
       observer.disconnect();
-      resolve(false);
+      if (!settled) {
+        settled = true;
+        resolve(false);
+      }
     }, maxWaitMs);
 
     const observer = new MutationObserver(() => {
       const target = getTargetElement(targetSelector);
-      if (target && target.children.length > 0) {
+      if (target && target.children.length > 0 && !settled) {
+        settled = true;
         clearTimeout(timeout);
         observer.disconnect();
-        const delay = targetSelector === "player-page" ? 1000 : 100;
-        setTimeout(() => resolve(true), delay);
+        if (isPlayer) {
+          void waitForPlayerTargetStable(PLAYER_READY_STABILITY_MS).then(resolve);
+        } else {
+          setTimeout(() => resolve(true), 100);
+        }
       }
     });
 
@@ -1233,7 +1360,10 @@ const waitForTargetReady = async (targetSelector: string, maxWaitMs: number = 50
       observer.observe(appElement, { childList: true, subtree: true });
     } else {
       clearTimeout(timeout);
-      resolve(false);
+      if (!settled) {
+        settled = true;
+        resolve(false);
+      }
     }
   });
 };
@@ -1277,8 +1407,18 @@ const resolveImageUrl = (url: string): Promise<string> => {
   });
 };
 
+const isPagePlaceholderSrc = (src: string): boolean => {
+  try {
+    const pageHref = window.location?.href;
+    if (!pageHref) return false;
+    return new URL(src, pageHref).origin === new URL(pageHref).origin;
+  } catch {
+    return false;
+  }
+};
+
 const hasUsableSrc = (image: HTMLImageElement | null): image is HTMLImageElement =>
-  !!image && !!image.src && !image.src.startsWith("data:");
+  !!image && !!image.src && !image.src.startsWith("data:") && !isPagePlaceholderSrc(image.src);
 
 const isUsableAlbumArtImage = (image: HTMLImageElement | null): image is HTMLImageElement =>
   hasUsableSrc(image) && image.naturalHeight > 0;
@@ -1370,6 +1510,11 @@ export const createKawarp = async (
   }
 
   creationInProgress.add(location);
+
+  const initialRawArtworkUrl = getAlbumArtUrl();
+  const artworkPreparation: Promise<PreparedArtwork | null> = initialRawArtworkUrl
+    ? prepareArtwork(initialRawArtworkUrl).catch(() => null)
+    : Promise.resolve(null);
 
   const isReady = await waitForTargetReady(targetSelector);
   if (!isReady) {
@@ -1493,11 +1638,25 @@ export const createKawarp = async (
   watchOutputDisplay(state);
 
   state.isTransitioning = true;
-  let albumArtUrl = getAlbumArtUrl();
+  const currentRawArtworkUrl = getAlbumArtUrl();
+  let albumArtUrl: string | null = null;
+  let preparedHighlight: Promise<number | null> | undefined;
+  if (currentRawArtworkUrl) {
+    if (currentRawArtworkUrl === initialRawArtworkUrl) {
+      const prepared = await artworkPreparation;
+      if (prepared) {
+        albumArtUrl = prepared.url;
+        preparedHighlight = prepared.highlightLuminance;
+      } else {
+        albumArtUrl = await resolveImageUrl(currentRawArtworkUrl);
+      }
+    } else {
+      albumArtUrl = await resolveImageUrl(currentRawArtworkUrl);
+    }
+  }
   if (albumArtUrl) {
-    albumArtUrl = await resolveImageUrl(albumArtUrl);
     try {
-      await loadArtwork(state, state.instance, albumArtUrl);
+      await loadArtwork(state, state.instance, albumArtUrl, undefined, preparedHighlight);
       state.currentImageUrl = albumArtUrl;
       lastKnownImageUrl = albumArtUrl;
       logger.log("Kawarp loaded album art:", albumArtUrl);
@@ -1619,6 +1778,7 @@ export const destroyKawarp = (location?: string): void => {
     state.targetScale = 1;
     state.currentSpeed = 1;
     state.targetSpeed = 1;
+    state.speedBeforePause = 1;
     state.isPaused = false;
     state.videoMode = false;
     state.videoSource = null;
@@ -1877,6 +2037,7 @@ export const pauseKawarp = (location?: string, options: { immediate?: boolean } 
     if (!state || (!state.instance && !state.contextReleased) || state.isPaused) return;
 
     state.isPaused = true;
+    if (state.currentSpeed > 0) state.speedBeforePause = state.currentSpeed;
     state.targetSpeed = 0;
     if (!state.instance) {
       state.currentSpeed = 0;
@@ -1914,16 +2075,22 @@ export const resumeKawarp = (location?: string): void => {
     if (!state || (!state.instance && !state.contextReleased) || !state.isPaused) return;
 
     state.isPaused = false;
-    syncKawarpLoop(state, loc);
-
     const settings = state.lastSettings ?? DEFAULT_GRADIENT_SETTINGS;
-    state.targetSpeed = modeMotion(state, settings, state.lastMultipliers ?? DEFAULT_DYNAMIC_MULTIPLIERS).speed;
+    const targetSpeed = modeMotion(state, settings, state.lastMultipliers ?? DEFAULT_DYNAMIC_MULTIPLIERS).speed;
+    state.targetSpeed = targetSpeed;
     if (!state.instance) {
       state.currentSpeed = 0;
+      syncKawarpLoop(state, loc);
       return;
     }
 
-    if (state.speedAnimationId === null) {
+    // Resume at the speed the view had before pausing instead of ramping up from zero.
+    const restoredSpeed = state.speedBeforePause > 0 ? state.speedBeforePause : targetSpeed;
+    state.currentSpeed = restoredSpeed;
+    state.instance.animationSpeed = restoredSpeed;
+    syncKawarpLoop(state, loc);
+
+    if (Math.abs(state.targetSpeed - state.currentSpeed) >= SPEED_THRESHOLD && state.speedAnimationId === null) {
       state.speedAnimationId = requestAnimationFrame(() => animateSpeed(state));
     }
   };
