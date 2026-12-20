@@ -804,6 +804,8 @@ const syncKawarpLoop = (state: KawarpState, location: string): void => {
 
 const kawarps = new Map<string, KawarpState>();
 const creationInProgress = new Set<string>();
+let snapshotPlayerVideoId: string | null = null;
+
 let lastKnownImageUrl: string | null = null;
 let videoWatcherId: number | null = null;
 let videoWatcherActive = false;
@@ -1494,6 +1496,7 @@ export const createKawarp = async (
   targetSelector: string = "player-page"
 ): Promise<boolean> => {
   const location = getLocationFromSelector(targetSelector);
+  if (location === "player") installBackgroundCaptureListener();
 
   // Prevent concurrent creation attempts
   if (creationInProgress.has(location)) {
@@ -1631,6 +1634,7 @@ export const createKawarp = async (
     scale: 1,
   });
 
+  if (location === "player") restoreBackgroundPhase(state.instance);
   state.currentSpeed = dynamicSpeed;
   state.targetSpeed = dynamicSpeed;
   state.lastSettings = { ...settings };
@@ -1656,7 +1660,9 @@ export const createKawarp = async (
   }
   if (albumArtUrl) {
     try {
+      const artworkVideoId = location === "player" ? getVideoIdFromUrl() : null;
       await loadArtwork(state, state.instance, albumArtUrl, undefined, preparedHighlight);
+      if (location === "player") snapshotPlayerVideoId = artworkVideoId === getVideoIdFromUrl() ? artworkVideoId : null;
       state.currentImageUrl = albumArtUrl;
       lastKnownImageUrl = albumArtUrl;
       logger.log("Kawarp loaded album art:", albumArtUrl);
@@ -1670,6 +1676,7 @@ export const createKawarp = async (
   syncKawarpLoop(state, location);
   state.isTransitioning = false;
   processQueuedImage(state, location);
+  if (location === "player") notifyBackgroundFrameReady();
   startVideoWatcher();
 
   state.observer = new IntersectionObserver(
@@ -1711,6 +1718,7 @@ export const createKawarp = async (
 export const destroyKawarp = (location?: string): void => {
   if (location) {
     const state = getKawarpState(location);
+    if (location === "player") snapshotPlayerVideoId = null;
     logger.log(`Destroying kawarp for location: ${location}`);
     clearHiddenReleaseTimer(state);
     state.stopWatchingPipVisibility?.();
@@ -1834,8 +1842,11 @@ const processImageTransition = async (
 
   try {
     const instance = state.instance;
+    const artworkVideoId = location === "player" ? getVideoIdFromUrl() : null;
+    if (location === "player") snapshotPlayerVideoId = null;
     await loadArtwork(state, instance, imageUrl, options.instant ? 0 : undefined);
     if (state.instance !== instance) return;
+    if (location === "player") snapshotPlayerVideoId = artworkVideoId === getVideoIdFromUrl() ? artworkVideoId : null;
     state.currentImageUrl = imageUrl;
     lastKnownImageUrl = imageUrl;
     logger.log(`Updated kawarp image for ${location}:`, imageUrl);
@@ -1859,6 +1870,7 @@ const processImageTransition = async (
     state.isTransitioning = false;
     state.transitionTimeoutId = null;
     processQueuedImage(state, location);
+    if (location === "player") notifyBackgroundFrameReady();
   }, transitionDuration);
 };
 
@@ -2207,4 +2219,65 @@ export const setPipKawarpImage = async (imageUrl: string): Promise<void> => {
   }
 
   await processImageTransition(state, imageUrl, PIP_LOCATION);
+};
+
+/** Capture only a stable, visible artwork frame, immediately after rendering it. */
+export const capturePlayerBackground = (allowHidden = false): { key: string; image: string; filter: string; opacity: number; phase: number } | null => {
+  const state = kawarps.get("player");
+  const key = getVideoIdFromUrl();
+  const hidden = isHostSurfaceDetached(document) || !isDocumentVisible(document);
+  if (!state?.instance || !state.canvas || !state.container || !state.currentImageUrl ||
+      !key || key !== snapshotPlayerVideoId || state.isTransitioning || state.videoMode ||
+      (hidden && !allowHidden) || !state.isVisible || state.isPaused ||
+      state.container.style.opacity === "0" || !state.lastSettings) return null;
+  try {
+    const canvas = state.canvas;
+    if (!canvas.width || !canvas.height) return null;
+    const small = document.createElement("canvas");
+    const scale = 96 / Math.max(canvas.width, canvas.height);
+    small.width = Math.max(1, Math.round(canvas.width * scale));
+    small.height = Math.max(1, Math.round(canvas.height * scale));
+    const context = small.getContext("2d");
+    if (!context) return null;
+    const phase = (state.instance as unknown as { accumulatedTime?: number }).accumulatedTime;
+    if (typeof phase !== "number" || !Number.isFinite(phase) || phase < 0 || phase >= 1e9) return null;
+    // The drawing buffer is preserved; read it without drawing a new frame when hidden.
+    if (!hidden) state.instance.renderFrame(phase);
+    context.drawImage(canvas, 0, 0, small.width, small.height);
+    const image = small.toDataURL("image/webp", 0.8);
+    if (!image.startsWith("data:image/") || image.length > 32768) return null;
+    return { key, image, filter: state.container.style.filter, opacity: state.lastSettings.kawarpOpacity, phase };
+  } catch (error) {
+    logger.log("Unable to capture player background", error);
+    return null;
+  }
+};
+
+let backgroundCaptureListenerInstalled = false;
+const installBackgroundCaptureListener = (): void => {
+  if (backgroundCaptureListenerInstalled || !globalThis.chrome?.storage?.local) return;
+  backgroundCaptureListenerInstalled = true;
+  window.addEventListener("glassy-player-frame-visible", () => {
+    const state = kawarps.get("player");
+    if (state?.instance) restoreBackgroundPhase(state.instance);
+  });
+  window.addEventListener("glassy-player-frame-request", event => {
+    const detail = (event as CustomEvent<{ frame: ReturnType<typeof capturePlayerBackground>; allowHidden?: boolean }>).detail;
+    if (detail && typeof detail === "object") detail.frame = capturePlayerBackground(detail.allowHidden === true);
+  });
+};
+
+const notifyBackgroundFrameReady = (): void => {
+  if (backgroundCaptureListenerInstalled) window.dispatchEvent(new Event("glassy-player-frame-ready"));
+};
+
+// Kawarp 1.3.1 keeps its animation clock as accumulatedTime. Matching it to the
+// saved frame keeps the normal fade from jumping to an unrelated animation phase.
+const restoreBackgroundPhase = (instance: Kawarp): void => {
+  const layer = document.getElementById("bls-instant-background");
+  if (!layer || layer.getAttribute("data-video-id") !== getVideoIdFromUrl()) return;
+  const phase = Number(layer.getAttribute("data-phase"));
+  const clock = instance as unknown as { accumulatedTime?: number };
+  if (typeof clock.accumulatedTime !== "number" || !Number.isFinite(phase) || phase < 0 || phase >= 1e9) return;
+  clock.accumulatedTime = phase;
 };
