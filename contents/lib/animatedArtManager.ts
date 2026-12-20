@@ -4,6 +4,13 @@ import { setCorsMediaSource } from "@/shared/utils/corsMediaSource";
 import { logger } from "@/shared/utils/logger";
 import { Storage } from "@plasmohq/storage";
 import browser from "webextension-polyfill";
+import {
+  HOST_SURFACE_DETACHED_ATTR,
+  applyAnimatedArtPlayback,
+  readHostSurfaceDetached,
+  readPlayerPageOpen,
+  shouldPlayAnimatedArt,
+} from "./animatedArtPlayback";
 import { getToken } from "./artworkToken";
 
 const NOT_FOUND_EXPIRY_MS = 7 * 24 * 60 * 60 * 1000;
@@ -389,12 +396,49 @@ function injectAnimatedArt(videoUrl: string): void {
   }
 
   thumbnail.appendChild(video);
+  startPlaybackWatcher();
+  syncAnimatedArtPlayback();
 
   logger.log("Animated art: video injected");
 }
 
 function getVideoElement(): HTMLVideoElement | null {
   return document.querySelector(ANIMATED_ART_VIDEO_SELECTOR);
+}
+
+// ── Playback gating ──
+// The artwork loop is a muted decoration: it runs only while the player page is the visible
+// view and the window is shown. Never touches the song's own <video>.
+
+let pausedByPlayback = false;
+let playbackWatcher: MutationObserver | null = null;
+
+function syncAnimatedArtPlayback(): void {
+  const video = getVideoElement();
+  if (!video) return;
+  applyAnimatedArtPlayback(
+    video,
+    shouldPlayAnimatedArt({
+      hostSurfaceDetached: readHostSurfaceDetached(document),
+      playerPageOpen: readPlayerPageOpen(document),
+      pausedByPlayback,
+    })
+  );
+}
+
+function stopPlaybackWatcher(): void {
+  playbackWatcher?.disconnect();
+  playbackWatcher = null;
+}
+
+function startPlaybackWatcher(): void {
+  stopPlaybackWatcher();
+  if (typeof MutationObserver === "undefined") return;
+  const observer = new MutationObserver(() => syncAnimatedArtPlayback());
+  observer.observe(document.documentElement, { attributes: true, attributeFilter: [HOST_SURFACE_DETACHED_ATTR] });
+  const layout = document.querySelector("ytmusic-app-layout");
+  if (layout) observer.observe(layout, { attributes: true, attributeFilter: ["player-page-open", "player-ui-state"] });
+  playbackWatcher = observer;
 }
 
 // ── Crossfade utilities ──
@@ -466,6 +510,7 @@ function holdCurrentVideoAsDummy(): void {
 }
 
 function removeAnimatedArt(): void {
+  stopPlaybackWatcher();
   const video = getVideoElement();
   if (!video) return;
 
@@ -592,6 +637,7 @@ export function cleanup(): void {
   currentPlayerData = null;
   lastProcessedVideoId = null;
   videoIdToAlbumMap.clear();
+  pausedByPlayback = false;
   isEnabled = false;
 }
 
@@ -712,17 +758,19 @@ export function getAnimatedArtState(): AnimatedArtState {
 }
 
 export function pauseAnimatedArt(): void {
+  pausedByPlayback = true;
   const video = getVideoElement();
   if (video) {
-    video.pause();
+    syncAnimatedArtPlayback();
     logger.log("Animated art: paused");
   }
 }
 
 export function resumeAnimatedArt(): void {
+  pausedByPlayback = false;
   const video = getVideoElement();
   if (video) {
-    video.play();
+    syncAnimatedArtPlayback();
     logger.log("Animated art: resumed");
   }
 }

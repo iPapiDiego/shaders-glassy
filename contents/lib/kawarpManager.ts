@@ -764,6 +764,7 @@ const kawarps = new Map<string, KawarpState>();
 const creationInProgress = new Set<string>();
 let lastKnownImageUrl: string | null = null;
 let videoWatcherId: number | null = null;
+let videoWatcherActive = false;
 
 const syncHostSurfaceDetached = (): void => {
   const detached = isHostSurfaceDetached(document);
@@ -1089,20 +1090,42 @@ const syncVideoSource = (
   if (now - state.videoUnavailableSince >= VIDEO_UNAVAILABLE_GRACE_MS) leaveVideoMode(state, location);
 };
 
+const isVideoWanted = (): boolean => {
+  for (const state of kawarps.values()) {
+    if (state.lastSettings?.videoEnabled || state.videoMode) return true;
+  }
+  return false;
+};
+
+// The fallback interval only runs while a view follows video (videoEnabled/videoMode).
+// Idle backgrounds do not wake the renderer twice a second for nothing.
+const refreshVideoFallback = (): void => {
+  if (!videoWatcherActive) return;
+  const wanted = isVideoWanted();
+  if (wanted && videoWatcherId === null) {
+    videoWatcherId = window.setInterval(syncVideoSources, VIDEO_WATCH_FALLBACK_MS);
+  } else if (!wanted && videoWatcherId !== null) {
+    window.clearInterval(videoWatcherId);
+    videoWatcherId = null;
+  }
+};
+
 const syncVideoSources = (): void => {
-  let videoWanted = false;
   let anyVisible = false;
   for (const state of kawarps.values()) {
-    if (state.lastSettings?.videoEnabled || state.videoMode) videoWanted = true;
     if (canSampleForState(state)) anyVisible = true;
   }
-  if (!videoWanted) return;
+  if (!isVideoWanted()) {
+    refreshVideoFallback();
+    return;
+  }
   const playableVideo = anyVisible ? findPlayableVideo() : null;
   const now = performance.now();
   for (const [location, state] of kawarps) {
     const source = location === PIP_LOCATION ? findPipPlayableVideo(state) ?? playableVideo : playableVideo;
     syncVideoSource(state, location, source, now);
   }
+  refreshVideoFallback();
 };
 
 const handleVideoWatchEvent = (): void => {
@@ -1130,17 +1153,23 @@ const detachVideoWatcherListeners = (): void => {
 };
 
 const startVideoWatcher = (): void => {
-  if (videoWatcherId !== null) return;
+  if (videoWatcherActive) {
+    refreshVideoFallback();
+    return;
+  }
+  videoWatcherActive = true;
   attachVideoWatcherListeners();
-  // Fallback only: video/navigation events trigger syncVideoSources immediately.
-  videoWatcherId = window.setInterval(syncVideoSources, VIDEO_WATCH_FALLBACK_MS);
+  // Fallback only: video/navigation events trigger syncVideoSources immediately,
+  // and the interval exists only while some view follows video.
+  refreshVideoFallback();
   syncVideoSources();
 };
 
 const stopVideoWatcher = (): void => {
-  if (videoWatcherId === null) return;
+  if (!videoWatcherActive) return;
+  videoWatcherActive = false;
   detachVideoWatcherListeners();
-  window.clearInterval(videoWatcherId);
+  if (videoWatcherId !== null) window.clearInterval(videoWatcherId);
   videoWatcherId = null;
   resetVideoLookupCache();
 };
@@ -1600,6 +1629,7 @@ export const destroyKawarp = (location?: string): void => {
     state.lastAppliedBrightness = null;
 
     kawarps.delete(location);
+    refreshVideoFallback();
     if (location === "homepage" || location === "search") {
       removeBrowseKawarpToken(location);
     }
@@ -1790,12 +1820,14 @@ export const updateKawarpSettings = (
       }
       state.container.style.opacity = String(isVideoMode(state) ? settings.videoOpacity : settings.kawarpOpacity);
       applyArtworkBrightness(state, SETTING_CHANGE_FILTER_TRANSITION_MS);
+      refreshVideoFallback();
       return;
     }
     applyModeSettings(state);
     if (state.videoSource)
       state.instance.loadVideo(state.videoSource, videoSourceOptions(state, state.videoSource, settings));
     syncVideoSource(state, loc, settings.videoEnabled ? findPlayableVideo() : null, performance.now());
+    refreshVideoFallback();
 
     applyArtworkBrightness(state, SETTING_CHANGE_FILTER_TRANSITION_MS);
   };
