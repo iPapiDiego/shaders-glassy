@@ -88,6 +88,8 @@ export const initialize = (updateCallback: UpdateCallback, navigationChangeCallb
 
   onNavigationChange = navigationChangeCallback ?? null;
   immediateUpdate = () => {
+    clearTimeout(timeoutId);
+    hasQueuedUpdate = false;
     Promise.resolve(updateCallback()).catch(error => {
       logger.error("Immediate gradient update failed:", error);
     });
@@ -232,11 +234,15 @@ const isPlayerPageOpen = (): boolean => {
 };
 
 const setupPlayerPageObserver = (): void => {
+  let playerWasOpen = false;
   playerPageObserver = new MutationObserver(mutations => {
     for (const mutation of mutations) {
       if (mutation.type === "attributes" && mutation.target instanceof Element && mutation.target.matches("ytmusic-app-layout")) {
-        if (isPlayerPageOpen()) immediateUpdate?.();
-        else debouncedUpdate?.();
+        const playerIsOpen = isPlayerPageOpen();
+        if (playerIsOpen !== playerWasOpen) {
+          playerWasOpen = playerIsOpen;
+          immediateUpdate?.();
+        }
         break;
       }
       if (mutation.type === "childList") {
@@ -269,6 +275,7 @@ const setupPlayerPageObserver = (): void => {
     });
     const layout = ytdAppElement.querySelector("ytmusic-app-layout");
     if (layout) {
+      playerWasOpen = isPlayerPageOpen();
       playerPageObserver?.observe(layout, {
         attributes: true,
         attributeFilter: ["player-page-open", "player-ui-state"],

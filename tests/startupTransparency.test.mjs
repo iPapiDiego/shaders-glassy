@@ -921,7 +921,7 @@ test("hasActiveEffect follows the current view instead of checking only the play
   }
 });
 
-test("opening the player view triggers checkAndUpdateGradient immediately, without the 300 ms debounce", async () => {
+test("opening and closing the player update immediately once", async () => {
   const env = setupEnvironment({ withBrowseAndSearch: false });
   try {
     env.layout.removeAttribute("player-page-open");
@@ -934,9 +934,9 @@ test("opening the player view triggers checkAndUpdateGradient immediately, witho
     assert.equal(updates, 1, "opening the player updates as soon as the attribute appears");
 
     env.layout.removeAttribute("player-page-open");
-    assert.equal(updates, 1, "closing the player keeps the debounced update");
+    assert.equal(updates, 2, "closing the player updates immediately");
     await env.timers.advance(300);
-    assert.equal(updates, 2, "closing still refreshes after the 300 ms debounce");
+    assert.equal(updates, 2, "closing does not queue a duplicate update");
 
     navigationManager.cleanup();
   } finally {

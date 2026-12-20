@@ -69,6 +69,7 @@ interface KawarpState {
   hiddenReleaseTimerId: number | null;
   contextReleased: boolean;
   contextRecreating: boolean;
+  releasedPhase: number | null;
   snapshotElement: HTMLElement | null;
   stopWatchingPipVisibility: (() => void) | null;
 }
@@ -114,6 +115,7 @@ const createEmptyState = (): KawarpState => ({
   hiddenReleaseTimerId: null,
   contextReleased: false,
   contextRecreating: false,
+  releasedPhase: null,
   snapshotElement: null,
   stopWatchingPipVisibility: null,
 });
@@ -595,6 +597,8 @@ const releaseHiddenContext = (state: KawarpState, location: string): void => {
   logger.log(`Releasing hidden Kawarp WebGL context for ${location}`);
 
   stopKawarpLoop(state);
+  const phase = (instance as unknown as { accumulatedTime?: number }).accumulatedTime;
+  state.releasedPhase = typeof phase === "number" && Number.isFinite(phase) && phase >= 0 && phase < 1e9 ? phase : null;
   const canvas = state.canvas;
   const snapshot = createFrameSnapshot(state);
 
@@ -668,6 +672,8 @@ const recreateHiddenContext = async (state: KawarpState, location: string): Prom
     canvas = container.ownerDocument.createElement("canvas");
     canvas.style.cssText = "width: 100%; height: 100%; display: block;";
     instance = createInstanceForState(state, canvas, settings, multipliers);
+    const clock = instance as unknown as { accumulatedTime?: number };
+    if (state.releasedPhase !== null && typeof clock.accumulatedTime === "number") clock.accumulatedTime = state.releasedPhase;
     state.instance = instance;
     state.canvas = canvas;
     const motion = modeMotion(state, settings, multipliers);
@@ -700,6 +706,7 @@ const recreateHiddenContext = async (state: KawarpState, location: string): Prom
     else container.appendChild(canvas);
     state.snapshotElement = null;
     state.contextReleased = false;
+    state.releasedPhase = null;
     state.contextRecreating = false;
 
     applyModeSettings(state);
@@ -2048,6 +2055,22 @@ export const pauseKawarp = (location?: string, options: { immediate?: boolean } 
     const state = kawarps.get(loc);
     if (!state || (!state.instance && !state.contextReleased) || state.isPaused) return;
 
+    // Carry the visible browse frame into the player before its loop resumes.
+    if ((loc === "homepage" || loc === "search") && state.instance &&
+        document.querySelector("ytmusic-app-layout")?.hasAttribute("player-page-open")) {
+      const player = kawarps.get("player");
+      const phase = (state.instance as unknown as { accumulatedTime?: number }).accumulatedTime;
+      if (player && state.currentImageUrl && player.currentImageUrl === state.currentImageUrl &&
+          typeof phase === "number" && Number.isFinite(phase) && phase >= 0 && phase < 1e9) {
+        if (player.instance) {
+          const clock = player.instance as unknown as { accumulatedTime?: number };
+          if (typeof clock.accumulatedTime === "number") clock.accumulatedTime = phase;
+        } else if (player.contextReleased) {
+          player.releasedPhase = phase;
+        }
+      }
+    }
+
     state.isPaused = true;
     if (state.currentSpeed > 0) state.speedBeforePause = state.currentSpeed;
     state.targetSpeed = 0;
@@ -2257,6 +2280,13 @@ let backgroundCaptureListenerInstalled = false;
 const installBackgroundCaptureListener = (): void => {
   if (backgroundCaptureListenerInstalled || !globalThis.chrome?.storage?.local) return;
   backgroundCaptureListenerInstalled = true;
+  document.addEventListener("pointerenter", event => {
+    const target = event.target;
+    if (!(target instanceof Element) || !target.matches("ytmusic-player-bar")) return;
+    if (!isDocumentVisible(document) || isHostSurfaceDetached(document)) return;
+    const state = kawarps.get("player");
+    if (state?.contextReleased && !state.contextRecreating) void recreateHiddenContext(state, "player");
+  }, true);
   window.addEventListener("glassy-player-frame-visible", () => {
     const state = kawarps.get("player");
     if (state?.instance) restoreBackgroundPhase(state.instance);
