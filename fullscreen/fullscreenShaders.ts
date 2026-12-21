@@ -13,6 +13,7 @@ import {
   HIDDEN_RELEASE_MS,
   hasFiniteFrameRateCap,
   MAX_RENDER_FPS,
+  PAUSED_RENDER_FPS,
   shouldRenderFrameAt,
   videoMotion,
 } from "../shared/utils/videoSettings";
@@ -138,6 +139,19 @@ function installFullscreenShaders(): void {
   };
   let playbackPaused = window.__blsLastState?.isPaused === true;
   let windowVisible = document.visibilityState === "visible";
+  let windowFocused = true;
+  const syncWindowFocus = (): void => {
+    if (typeof document.hasFocus !== "function") {
+      windowFocused = true;
+      return;
+    }
+    try {
+      windowFocused = document.hasFocus();
+    } catch {
+      windowFocused = true;
+    }
+  };
+  syncWindowFocus();
 
   let instance: Kawarp | null = null;
   let container: HTMLDivElement | null = null;
@@ -199,7 +213,8 @@ function installFullscreenShaders(): void {
     const tick = (now: number): void => {
       renderAnimationId = null;
       if (!instance || disposed || !isLoopRunning) return;
-      if (shouldRenderFrameAt(now, lastRenderAt, MAX_RENDER_FPS)) {
+      const maxFps = Math.min(MAX_RENDER_FPS, windowFocused ? MAX_RENDER_FPS : PAUSED_RENDER_FPS);
+      if (shouldRenderFrameAt(now, lastRenderAt, maxFps)) {
         lastRenderAt = now;
         instance.renderFrame();
       }
@@ -912,6 +927,9 @@ function installFullscreenShaders(): void {
     }
   });
 
+  window.addEventListener("focus", syncWindowFocus, true);
+  window.addEventListener("blur", syncWindowFocus, true);
+
   document.addEventListener("visibilitychange", () => {
     applyVisibilityChange(document.visibilityState === "visible");
   });
@@ -977,6 +995,8 @@ function installFullscreenShaders(): void {
 
   window.addEventListener("pagehide", () => {
     disposed = true;
+    window.removeEventListener("focus", syncWindowFocus, true);
+    window.removeEventListener("blur", syncWindowFocus, true);
     destroyMount();
   });
 

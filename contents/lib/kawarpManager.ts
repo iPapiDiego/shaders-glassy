@@ -462,6 +462,41 @@ const stopKawarpLoop = (state: KawarpState): void => {
   state.instance?.stop();
 };
 
+const BACKGROUND_FPS_STORAGE_KEY = "glassy-background-fps";
+const MIN_BACKGROUND_FPS = 15;
+
+const readBackgroundFpsCap = (): number => {
+  try {
+    const storage =
+      (typeof window !== "undefined" && window.localStorage) ||
+      (typeof localStorage !== "undefined" ? localStorage : null);
+    if (!storage || typeof storage.getItem !== "function") return MAX_RENDER_FPS;
+    const raw = storage.getItem(BACKGROUND_FPS_STORAGE_KEY);
+    if (raw === null || raw === undefined) return MAX_RENDER_FPS;
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) && parsed >= MIN_BACKGROUND_FPS && parsed <= MAX_RENDER_FPS
+      ? parsed
+      : MAX_RENDER_FPS;
+  } catch {
+    return MAX_RENDER_FPS;
+  }
+};
+
+let mainWindowFocused = true;
+
+const syncWindowFocus = (): void => {
+  const doc = typeof document !== "undefined" ? document : null;
+  if (!doc || typeof doc.hasFocus !== "function") {
+    mainWindowFocused = true;
+    return;
+  }
+  try {
+    mainWindowFocused = doc.hasFocus();
+  } catch {
+    mainWindowFocused = true;
+  }
+};
+
 let browseInteractionActive = false;
 
 export const setBrowseInteractionActive = (active: boolean): void => {
@@ -470,6 +505,7 @@ export const setBrowseInteractionActive = (active: boolean): void => {
 
 const startMainKawarpLoop = (state: KawarpState, location: string): void => {
   if (!state.instance) return;
+  if (state.renderAnimationId !== null) return;
   if (!hasFiniteFrameRateCap(MAX_RENDER_FPS)) {
     // No valid fps cap: keep @kawarp/core's native rAF loop untouched.
     state.instance.start();
@@ -483,12 +519,15 @@ const startMainKawarpLoop = (state: KawarpState, location: string): void => {
     cancelAnimationFrame(internals.animationId);
     internals.animationId = null;
   }
-  if (state.renderAnimationId !== null) return;
 
+  // Optional background cap is latched when the loop starts; pausing and focus still tighten it.
+  const backgroundFpsCap = readBackgroundFpsCap();
   const tick = (now: number): void => {
     state.renderAnimationId = null;
     if (!state.instance) return;
-    if (shouldRenderFrameAt(now, state.lastRenderAt, effectiveRenderFps(playbackPaused || (browseInteractionActive && (location === "homepage" || location === "search"))))) {
+    const focusCap = mainWindowFocused ? MAX_RENDER_FPS : PAUSED_RENDER_FPS;
+    const maxFps = Math.min(backgroundFpsCap, focusCap);
+    if (shouldRenderFrameAt(now, state.lastRenderAt, effectiveRenderFps(playbackPaused || (browseInteractionActive && (location === "homepage" || location === "search")), maxFps))) {
       state.lastRenderAt = now;
       state.instance.renderFrame();
     }
@@ -837,6 +876,7 @@ const syncHostSurfaceDetached = (): void => {
 
 /** Re-evaluate main loops after a visibility signal (window events or navigationManager poll). */
 export const syncRenderVisibility = (): void => {
+  syncWindowFocus();
   for (const [location, state] of kawarps) {
     if (location === PIP_LOCATION) continue;
     if (!state.instance && !state.contextReleased) continue;
@@ -854,9 +894,11 @@ const handleRenderResize = (): void => {
 };
 
 const attachRenderVisibilityListeners = (): void => {
+  syncWindowFocus();
   if (renderVisibilityListenersAttached) return;
   window.addEventListener("visibilitychange", syncRenderVisibility, true);
   window.addEventListener("focus", syncRenderVisibility, true);
+  window.addEventListener("blur", syncWindowFocus, true);
   window.addEventListener("pageshow", syncRenderVisibility, true);
   window.addEventListener("resize", handleRenderResize, { capture: true, passive: true });
   renderVisibilityListenersAttached = true;
@@ -870,6 +912,7 @@ export const cleanupRenderVisibilityListeners = (): void => {
   if (!renderVisibilityListenersAttached) return;
   window.removeEventListener("visibilitychange", syncRenderVisibility, true);
   window.removeEventListener("focus", syncRenderVisibility, true);
+  window.removeEventListener("blur", syncWindowFocus, true);
   window.removeEventListener("pageshow", syncRenderVisibility, true);
   window.removeEventListener("resize", handleRenderResize, true);
   renderVisibilityListenersAttached = false;
