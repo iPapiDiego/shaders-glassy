@@ -500,70 +500,155 @@ const runFrames = (env, frames, dt = 1000 / 60) => {
 
 const fpsOver = (instance, frames, dt = 1000 / 60) => instance.renderTimes.length / ((frames * dt) / 1000);
 
-test("sin foco el bucle principal renderiza ~30 fps y al enfocar vuelve a ~60 sin reiniciar", async () => {
-  const env = createEnv({ focused: false });
+const framesFor = ms => Math.ceil(ms / (1000 / 60));
+const rendersDuring = (env, instance, ms) => {
+  instance.renderTimes.length = 0;
+  runFrames(env, framesFor(ms));
+  return instance.renderTimes.length;
+};
+const blur = env => {
+  env.state.focused = false;
+  env.window.dispatch("blur");
+};
+const focus = env => {
+  env.state.focused = true;
+  env.window.dispatch("focus");
+};
+const withMain = async (envOptions, selector, run) => {
+  const env = createEnv(envOptions);
   installGlobals(env);
   try {
-    const instance = await createKawarpFor(env, "player-page");
-    assert.equal(kawarpManager.effectiveRenderFps(false), 60);
-    assert.equal(kawarpManager.effectiveRenderFps(true), 30);
-    const startedAfterCreate = instance.started;
-
-    instance.renderTimes.length = 0;
-    runFrames(env, 120);
-    const unfocusedFps = fpsOver(instance, 120);
-    assert.ok(unfocusedFps > 28.5 && unfocusedFps < 31.5, `expected ~30 fps without focus, got ${unfocusedFps}`);
-    assert.equal(instance.stopped, 0, "losing focus must not stop the loop");
-
-    env.state.focused = true;
-    env.window.dispatch("focus");
-    instance.renderTimes.length = 0;
-    runFrames(env, 1);
-    assert.equal(instance.renderTimes.length, 1, "the first frame after focus renders immediately");
-    runFrames(env, 119);
-    const focusedFps = fpsOver(instance, 120);
-    assert.ok(focusedFps > 58.5 && focusedFps < 61.5, `expected ~60 fps with focus, got ${focusedFps}`);
-    assert.equal(instance.stopped, 0, "refocusing must not restart the loop");
-    assert.equal(instance.started, startedAfterCreate, "refocusing must not restart the Kawarp loop");
-
-    env.state.focused = false;
-    env.window.dispatch("blur");
-    instance.renderTimes.length = 0;
-    runFrames(env, 120);
-    const blurredAgainFps = fpsOver(instance, 120);
-    assert.ok(blurredAgainFps > 28.5 && blurredAgainFps < 31.5, `expected ~30 fps after blur, got ${blurredAgainFps}`);
+    const instance = await createKawarpFor(env, selector);
+    await run(env, instance);
   } finally {
     cleanupMain();
   }
+};
+
+test("tras 3 s sin foco el bucle principal se detiene y al enfocar vuelve a ~60 fps", async () => {
+  await withMain({ focused: true }, "player-page", async (env, instance) => {
+    rendersDuring(env, instance, 2000);
+    blur(env);
+    const before = rendersDuring(env, instance, 2900);
+    assert.ok(before > 165, `still 60 fps during the first 3 s, got ${before} frames`);
+    assert.equal(instance.stopped, 0);
+    runFrames(env, framesFor(200));
+    assert.equal(rendersDuring(env, instance, 2000), 0, "frozen after 3 s");
+    assert.equal(instance.isPlaying, false);
+
+    focus(env);
+    assert.equal(instance.isPlaying, true, "focus restarts the loop at once");
+    assert.ok(rendersDuring(env, instance, 1000) >= 59);
+  });
 });
 
-test("la regla de foco se aplica a player, homepage y search", async () => {
-  for (const selector of ["player-page", "browse-page", "search-page"]) {
-    const env = createEnv({ focused: false });
-    installGlobals(env);
-    try {
-      const instance = await createKawarpFor(env, selector);
-      instance.renderTimes.length = 0;
-      runFrames(env, 120);
-      const unfocusedFps = fpsOver(instance, 120);
-      assert.ok(
-        unfocusedFps > 28.5 && unfocusedFps < 31.5,
-        `${selector}: expected ~30 fps without focus, got ${unfocusedFps}`
-      );
-
-      env.state.focused = true;
-      env.window.dispatch("focus");
-      instance.renderTimes.length = 0;
-      runFrames(env, 120);
-      const focusedFps = fpsOver(instance, 120);
-      assert.ok(
-        focusedFps > 58.5 && focusedFps < 61.5,
-        `${selector}: expected ~60 fps with focus, got ${focusedFps}`
-      );
-    } finally {
-      cleanupMain();
+test("un cambio de ventana de menos de 3 s no pausa", async () => {
+  await withMain({ focused: true }, "player-page", async (env, instance) => {
+    for (let i = 0; i < 3; i++) {
+      blur(env);
+      runFrames(env, framesFor(2500));
+      focus(env);
+      runFrames(env, framesFor(1000));
     }
+    assert.equal(instance.stopped, 0);
+  });
+});
+
+test("el ratón reactiva y al quedarse quieto o salir vuelve a contar 3 s", async () => {
+  await withMain({ focused: false }, "player-page", async (env, instance) => {
+    runFrames(env, framesFor(4000));
+    assert.equal(rendersDuring(env, instance, 1000), 0);
+
+    env.window.dispatch("pointermove");
+    assert.ok(rendersDuring(env, instance, 2900) > 165, "the pointer reactivates immediately");
+    runFrames(env, framesFor(200));
+    assert.equal(rendersDuring(env, instance, 1000), 0, "a resting pointer counts as inactive");
+
+    env.window.dispatch("pointermove");
+    runFrames(env, framesFor(2000));
+    env.window.dispatch("mouseout", { relatedTarget: null });
+    assert.ok(rendersDuring(env, instance, 2900) > 165, "leaving starts a new 3 s count");
+    runFrames(env, framesFor(200));
+    assert.equal(rendersDuring(env, instance, 1000), 0);
+  });
+});
+
+test("la pausa por inactividad vale para player, homepage y search", async () => {
+  for (const selector of ["player-page", "browse-page", "search-page"]) {
+    await withMain({ focused: false }, selector, async (env, instance) => {
+      runFrames(env, framesFor(4000));
+      assert.equal(rendersDuring(env, instance, 1000), 0, selector);
+      focus(env);
+      assert.ok(rendersDuring(env, instance, 1000) >= 59, selector);
+    });
   }
+});
+
+test("arranque sin foco: pinta el fondo completo antes de congelarse", async () => {
+  await withMain({ focused: false }, "player-page", async (env, instance) => {
+    assert.ok(rendersDuring(env, instance, 2000) > 100);
+    runFrames(env, framesFor(2000));
+    assert.equal(rendersDuring(env, instance, 1000), 0);
+  });
+});
+
+test("cambiar de carátula estando inactiva anima solo el fundido", async () => {
+  await withMain({ focused: false }, "player-page", async (env, instance) => {
+    runFrames(env, framesFor(4000));
+    const song = env.document.createElement("div");
+    song.id = "song-image";
+    const img = env.document.createElement("img");
+    img.src = "https://lh3.googleusercontent.com/next=w544-h544";
+    song.querySelector = () => img;
+    env.document.body.appendChild(song);
+    env.document.querySelector = selector => (selector.includes("img") ? img : null);
+
+    instance.renderTimes.length = 0;
+    const update = kawarpManager.updateKawarpImage("player");
+    for (let i = 0; i < 10; i++) {
+      env.frame();
+      await env.flush();
+    }
+    await update;
+    const fadeMs = instance.transitionDuration;
+    runFrames(env, framesFor(fadeMs + 500));
+    const last = instance.renderTimes.at(-1);
+    assert.ok(instance.renderTimes.length >= framesFor(fadeMs) - 10, "the crossfade is painted");
+    assert.ok(last - instance.renderTimes[0] >= fadeMs, "and it runs to the end");
+    assert.equal(rendersDuring(env, instance, 2000), 0, "then it freezes again");
+  });
+});
+
+test("cambiar ajustes estando inactiva repinta y vuelve a congelar", async () => {
+  await withMain({ focused: false }, "player-page", async (env, instance) => {
+    runFrames(env, framesFor(4000));
+    instance.renderTimes.length = 0;
+    kawarpManager.updateKawarpSettings(makeSettings({ kawarpSaturation: 1.2 }), makeMultipliers());
+    runFrames(env, framesFor(6000));
+    assert.ok(instance.renderTimes.length > 0);
+    assert.equal(rendersDuring(env, instance, 1000), 0);
+  });
+});
+
+test("los beats no despiertan un fondo congelado", async () => {
+  await withMain({ focused: false }, "player-page", async (env, instance) => {
+    runFrames(env, framesFor(4000));
+    let calls = 0;
+    instance.setOptions = () => calls++;
+    kawarpManager.updateKawarpSpeed(makeSettings(), makeMultipliers({ isBeat: true, scaleMultiplier: 1.2 }));
+    runFrames(env, 30);
+    assert.equal(calls, 0);
+  });
+});
+
+test("la inactividad no libera el contexto WebGL", async () => {
+  await withMain({ focused: false }, "player-page", async (env, instance) => {
+    runFrames(env, framesFor(kawarpManager.HIDDEN_RELEASE_MS + 5000), 1000 / 60);
+    assert.equal(instance.disposed, false);
+    focus(env);
+    assert.equal(KawarpStub.instances.length, 1);
+    assert.ok(rendersDuring(env, instance, 1000) >= 59);
+  });
 });
 
 test("en pausa el bucle sigue a 30 fps con o sin foco", async () => {
@@ -663,7 +748,7 @@ test("localStorage bloqueado o hasFocus ausente no rompen el bucle", async () =>
   }
 });
 
-test("la ventana de letras aplica la misma regla de foco a su bucle", async () => {
+test("la ventana de letras congela su fondo tras 3 s sin foco", async () => {
   const env = createEnv({ focused: false });
   installGlobals(env);
   try {
@@ -672,22 +757,25 @@ test("la ventana de letras aplica la misma regla de foco a su bucle", async () =
     await env.flush();
     assert.equal(KawarpStub.instances.length, 1);
     const instance = KawarpStub.instances[0];
-    const startedAfterMount = instance.started;
 
-    instance.renderTimes.length = 0;
-    runFrames(env, 120);
-    const unfocusedFps = fpsOver(instance, 120);
-    assert.ok(unfocusedFps > 28.5 && unfocusedFps < 31.5, `fullscreen expected ~30 fps without focus, got ${unfocusedFps}`);
-    assert.equal(instance.stopped, 0);
+    assert.ok(rendersDuring(env, instance, 2000) > 100);
+    runFrames(env, framesFor(2000));
+    assert.equal(rendersDuring(env, instance, 1000), 0);
+    assert.equal(instance.disposed, false);
 
-    env.state.focused = true;
-    env.window.dispatch("focus");
+    env.window.dispatch("bls:fullscreen-media", { detail: { artworkUrl: "https://lh3.googleusercontent.com/next" } });
     instance.renderTimes.length = 0;
-    runFrames(env, 120);
-    const focusedFps = fpsOver(instance, 120);
-    assert.ok(focusedFps > 58.5 && focusedFps < 61.5, `fullscreen expected ~60 fps with focus, got ${focusedFps}`);
-    assert.equal(instance.started, startedAfterMount, "fullscreen focus must not restart the loop");
+    await env.flush();
+    runFrames(env, framesFor(6000));
+    assert.ok(instance.renderTimes.length > 0, "a new cover is painted while inactive");
+    assert.equal(rendersDuring(env, instance, 1000), 0);
+
+    env.window.dispatch("pointermove");
+    assert.ok(rendersDuring(env, instance, 1000) >= 59);
+    focus(env);
+    assert.ok(rendersDuring(env, instance, 4000) >= 236);
     env.window.dispatch("pagehide");
+    assert.equal(env.window.listenerCount("pointermove"), 0);
   } finally {
     restoreGlobals();
   }

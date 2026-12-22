@@ -18,7 +18,9 @@ import {
   hasFiniteFrameRateCap,
   HIDDEN_RELEASE_MS,
   MAX_RENDER_FPS,
+  PAINT_MARGIN_MS,
   PAUSED_RENDER_FPS,
+  createInactivityTracker,
   shouldRenderFrameAt,
   videoMotion,
 } from "@/shared/utils/videoSettings";
@@ -62,6 +64,9 @@ interface KawarpState {
   pipAnimationId: number | null;
   renderAnimationId: number | null;
   lastRenderAt: number;
+  /** Pending paint window in ms (null: nothing new to show) and when it ends. */
+  paintMs: number | null;
+  paintUntil: number | null;
   lastAppliedTransition: string | null;
   lastAppliedFilter: string | null;
   lastAppliedBrightness: number | null;
@@ -109,6 +114,8 @@ const createEmptyState = (): KawarpState => ({
   pipAnimationId: null,
   renderAnimationId: null,
   lastRenderAt: Number.NEGATIVE_INFINITY,
+  paintMs: null,
+  paintUntil: null,
   lastAppliedTransition: null,
   lastAppliedFilter: null,
   lastAppliedBrightness: null,
@@ -162,6 +169,8 @@ export interface RenderLoopSignals {
   /** Whether playback is paused (only consulted when pauseWhenPlaybackPaused is true). */
   playbackPaused: boolean;
   pauseWhenPlaybackPaused: boolean;
+  /** Unfocused and idle: stops the loop only, the WebGL context is kept. */
+  inactive?: boolean;
 }
 
 /** Single decision for whether the main Kawarp loop should be running. */
@@ -172,11 +181,13 @@ export const shouldRunRenderLoop = ({
   userPaused,
   playbackPaused,
   pauseWhenPlaybackPaused,
+  inactive = false,
 }: RenderLoopSignals): boolean =>
   isIntersecting &&
   !hostSurfaceDetached &&
   documentVisible &&
   !userPaused &&
+  !inactive &&
   (!pauseWhenPlaybackPaused || !playbackPaused);
 
 const isVideoMode = (state: KawarpState): boolean => state.videoMode && !!state.lastSettings?.videoEnabled;
@@ -233,6 +244,7 @@ const applyModeSettings = (state: KawarpState, updateOpacity = true): void => {
     dithering: outputDithering(state, video ? settings.videoDithering : settings.kawarpDithering),
   });
   if (state.isPaused) state.instance.renderFrame();
+  requestPaint(state, settings.kawarpTransitionDuration);
   state.currentSpeed = state.isPaused ? 0 : motion.speed;
   state.targetSpeed = state.currentSpeed;
   state.targetScale = motion.scale;
@@ -357,6 +369,7 @@ const loadArtwork = async (
   if (state.instance !== instance || state.videoMode) return;
   state.highlightLuminance = highlightLuminance;
   applyArtworkBrightness(state);
+  requestPaint(state, instance.transitionDuration);
 };
 
 const animateScale = (state: KawarpState): void => {
@@ -458,6 +471,7 @@ const stopKawarpLoop = (state: KawarpState): void => {
     cancelAnimationFrame(state.renderAnimationId);
     state.renderAnimationId = null;
   }
+  state.paintUntil = null;
   state.lastRenderAt = Number.NEGATIVE_INFINITY;
   state.instance?.stop();
 };
@@ -479,21 +493,6 @@ const readBackgroundFpsCap = (): number => {
       : MAX_RENDER_FPS;
   } catch {
     return MAX_RENDER_FPS;
-  }
-};
-
-let mainWindowFocused = true;
-
-const syncWindowFocus = (): void => {
-  const doc = typeof document !== "undefined" ? document : null;
-  if (!doc || typeof doc.hasFocus !== "function") {
-    mainWindowFocused = true;
-    return;
-  }
-  try {
-    mainWindowFocused = doc.hasFocus();
-  } catch {
-    mainWindowFocused = true;
   }
 };
 
@@ -520,16 +519,25 @@ const startMainKawarpLoop = (state: KawarpState, location: string): void => {
     internals.animationId = null;
   }
 
-  // Optional background cap is latched when the loop starts; pausing and focus still tighten it.
+  // Optional background cap is latched when the loop starts; pausing still tightens it.
   const backgroundFpsCap = readBackgroundFpsCap();
   const tick = (now: number): void => {
     state.renderAnimationId = null;
     if (!state.instance) return;
-    const focusCap = mainWindowFocused ? MAX_RENDER_FPS : PAUSED_RENDER_FPS;
-    const maxFps = Math.min(backgroundFpsCap, focusCap);
-    if (shouldRenderFrameAt(now, state.lastRenderAt, effectiveRenderFps(playbackPaused || (browseInteractionActive && (location === "homepage" || location === "search")), maxFps))) {
+    if (shouldRenderFrameAt(now, state.lastRenderAt, effectiveRenderFps(playbackPaused || (browseInteractionActive && (location === "homepage" || location === "search")), backgroundFpsCap))) {
       state.lastRenderAt = now;
       state.instance.renderFrame();
+      if (state.paintMs !== null) {
+        state.paintUntil ??= now + state.paintMs;
+        if (now >= state.paintUntil) {
+          state.paintMs = null;
+          state.paintUntil = null;
+        }
+      }
+    }
+    if (isFrozen(state)) {
+      stopKawarpLoop(state);
+      return;
     }
     state.renderAnimationId = requestAnimationFrame(tick);
   };
@@ -811,8 +819,29 @@ const shouldRunLoopForState = (state: KawarpState): boolean => {
     userPaused: state.isPaused,
     playbackPaused,
     pauseWhenPlaybackPaused: PAUSE_WHEN_PLAYBACK_PAUSED,
+    inactive: isFrozen(state),
   });
 };
+
+/** Inactive with nothing left to paint. The floating window never freezes. */
+const isFrozen = (state: KawarpState): boolean =>
+  inactivity.isInactive() && state.paintMs === null && state.pipWindow === null;
+
+/** New content (artwork, settings, video): keep painting through its crossfade, even while inactive. */
+const requestPaint = (state: KawarpState, transitionMs: number): void => {
+  state.paintMs = transitionMs + PAINT_MARGIN_MS;
+  state.paintUntil = null;
+  if (!inactivity.isInactive()) return;
+  for (const [location, candidate] of kawarps) {
+    if (candidate === state) syncKawarpLoop(candidate, location);
+  }
+};
+
+const inactivity = createInactivityTracker(() => {
+  for (const [location, state] of kawarps) {
+    if (location !== PIP_LOCATION) syncKawarpLoop(state, location);
+  }
+});
 
 const startKawarpLoop = (state: KawarpState, location: string): void => {
   if (!state.instance) return;
@@ -876,7 +905,7 @@ const syncHostSurfaceDetached = (): void => {
 
 /** Re-evaluate main loops after a visibility signal (window events or navigationManager poll). */
 export const syncRenderVisibility = (): void => {
-  syncWindowFocus();
+  inactivity.refresh();
   for (const [location, state] of kawarps) {
     if (location === PIP_LOCATION) continue;
     if (!state.instance && !state.contextReleased) continue;
@@ -894,11 +923,10 @@ const handleRenderResize = (): void => {
 };
 
 const attachRenderVisibilityListeners = (): void => {
-  syncWindowFocus();
+  inactivity.attach(window, document);
   if (renderVisibilityListenersAttached) return;
   window.addEventListener("visibilitychange", syncRenderVisibility, true);
   window.addEventListener("focus", syncRenderVisibility, true);
-  window.addEventListener("blur", syncWindowFocus, true);
   window.addEventListener("pageshow", syncRenderVisibility, true);
   window.addEventListener("resize", handleRenderResize, { capture: true, passive: true });
   renderVisibilityListenersAttached = true;
@@ -909,10 +937,10 @@ export const cleanupRenderVisibilityListeners = (): void => {
     cancelAnimationFrame(resizeReevaluationId);
     resizeReevaluationId = null;
   }
+  inactivity.detach();
   if (!renderVisibilityListenersAttached) return;
   window.removeEventListener("visibilitychange", syncRenderVisibility, true);
   window.removeEventListener("focus", syncRenderVisibility, true);
-  window.removeEventListener("blur", syncWindowFocus, true);
   window.removeEventListener("pageshow", syncRenderVisibility, true);
   window.removeEventListener("resize", handleRenderResize, true);
   renderVisibilityListenersAttached = false;
@@ -1171,9 +1199,10 @@ const syncVideoSource = (
     if (state.videoSource !== followableVideo) {
       if (state.isTransitioning) return;
       followVideo(state, followableVideo, settings);
+      requestPaint(state, settings.kawarpTransitionDuration);
     }
     if (state.videoSource) {
-      sampleVideoBrightness(state, now);
+      if (!isFrozen(state)) sampleVideoBrightness(state, now);
       return;
     }
   }
@@ -1838,6 +1867,8 @@ export const destroyKawarp = (location?: string): void => {
     state.targetSpeed = 1;
     state.speedBeforePause = 1;
     state.isPaused = false;
+    state.paintMs = null;
+    state.paintUntil = null;
     state.videoMode = false;
     state.videoSource = null;
     state.videoUnavailableSince = null;
@@ -1879,6 +1910,8 @@ const processImageTransition = async (
   location: string,
   options: { instant?: boolean } = {}
 ): Promise<void> => {
+  // A track change in video mode still needs the new video frames painted.
+  if (state.videoMode) requestPaint(state, state.lastSettings?.kawarpTransitionDuration ?? 1000);
   // Loading artwork would replace the video; leaveVideoMode restores the current artwork instead.
   if (!state.instance || !state.container || state.videoMode || state.contextReleased) return;
 
@@ -1970,6 +2003,9 @@ export const updateKawarpSpeed = (
       state.lastMultipliers = { ...multipliers };
       return;
     }
+
+    // Beats must not wake the scale animation of a frozen background.
+    if (isFrozen(state)) return;
 
     const beatChanged = state.lastMultipliers?.isBeat !== multipliers.isBeat;
     const speedChanged = state.lastMultipliers?.speedMultiplier !== multipliers.speedMultiplier || beatChanged;

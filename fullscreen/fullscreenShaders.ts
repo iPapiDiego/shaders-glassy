@@ -13,7 +13,8 @@ import {
   HIDDEN_RELEASE_MS,
   hasFiniteFrameRateCap,
   MAX_RENDER_FPS,
-  PAUSED_RENDER_FPS,
+  createInactivityTracker,
+  PAINT_MARGIN_MS,
   shouldRenderFrameAt,
   videoMotion,
 } from "../shared/utils/videoSettings";
@@ -139,19 +140,11 @@ function installFullscreenShaders(): void {
   };
   let playbackPaused = window.__blsLastState?.isPaused === true;
   let windowVisible = document.visibilityState === "visible";
-  let windowFocused = true;
-  const syncWindowFocus = (): void => {
-    if (typeof document.hasFocus !== "function") {
-      windowFocused = true;
-      return;
-    }
-    try {
-      windowFocused = document.hasFocus();
-    } catch {
-      windowFocused = true;
-    }
-  };
-  syncWindowFocus();
+  const inactivity = createInactivityTracker(() => {
+    if (disposed) return;
+    syncLoopRunning();
+    if (!inactivity.isInactive()) applyMotionOnly();
+  });
 
   let instance: Kawarp | null = null;
   let container: HTMLDivElement | null = null;
@@ -184,6 +177,9 @@ function installFullscreenShaders(): void {
   let renderAnimationId: number | null = null;
   let lastRenderAt = Number.NEGATIVE_INFINITY;
   let disposed = false;
+  // Pending paint window in ms (null: nothing new to show) and when it ends.
+  let paintMs: number | null = null;
+  let paintUntil: number | null = null;
   let hiddenReleaseTimerId: number | null = null;
   let contextReleased = false;
   let contextRecreating = false;
@@ -195,6 +191,15 @@ function installFullscreenShaders(): void {
 
   const isVideoMode = (): boolean => isVideoActive && settings.videoEnabled;
   const isEffectivelyPaused = (): boolean => !windowVisible || (settings.pauseOnInactive && playbackPaused);
+
+  const isFrozen = (): boolean => inactivity.isInactive() && paintMs === null;
+
+  /** New content (artwork, settings, video): keep painting through its crossfade, even while inactive. */
+  const requestPaint = (): void => {
+    paintMs = settings.kawarpTransitionDuration + PAINT_MARGIN_MS;
+    paintUntil = null;
+    if (inactivity.isInactive() && !contextReleased) syncLoopRunning();
+  };
 
   const startRenderLoop = (): void => {
     if (!instance) return;
@@ -213,10 +218,21 @@ function installFullscreenShaders(): void {
     const tick = (now: number): void => {
       renderAnimationId = null;
       if (!instance || disposed || !isLoopRunning) return;
-      const maxFps = Math.min(MAX_RENDER_FPS, windowFocused ? MAX_RENDER_FPS : PAUSED_RENDER_FPS);
-      if (shouldRenderFrameAt(now, lastRenderAt, maxFps)) {
+      if (shouldRenderFrameAt(now, lastRenderAt, MAX_RENDER_FPS)) {
         lastRenderAt = now;
         instance.renderFrame();
+        if (paintMs !== null) {
+          paintUntil ??= now + paintMs;
+          if (now >= paintUntil) {
+            paintMs = null;
+            paintUntil = null;
+          }
+        }
+      }
+      if (isFrozen()) {
+        isLoopRunning = false;
+        stopRenderLoop();
+        return;
       }
       renderAnimationId = requestAnimationFrame(tick);
     };
@@ -229,6 +245,7 @@ function installFullscreenShaders(): void {
       renderAnimationId = null;
     }
     lastRenderAt = Number.NEGATIVE_INFINITY;
+    paintUntil = null;
     instance?.stop();
   };
 
@@ -448,7 +465,7 @@ function installFullscreenShaders(): void {
       isLoopRunning = false;
       return;
     }
-    const shouldRun = !isEffectivelyPaused();
+    const shouldRun = !isEffectivelyPaused() && !isFrozen();
     if (shouldRun && !isLoopRunning) {
       isLoopRunning = true;
       startRenderLoop();
@@ -566,7 +583,7 @@ function installFullscreenShaders(): void {
     const motion = computeMotion();
     instance.animationSpeed = isEffectivelyPaused() ? 0 : motion.speed;
     targetScale = motion.scale;
-    if (!isEffectivelyPaused() && scaleAnimationId === null) {
+    if (!isEffectivelyPaused() && !isFrozen() && scaleAnimationId === null) {
       scaleAnimationId = requestAnimationFrame(animateScale);
     }
   };
@@ -584,6 +601,7 @@ function installFullscreenShaders(): void {
       dithering: outputDithering(video ? settings.videoDithering : settings.kawarpDithering),
     });
     targetScale = motion.scale;
+    requestPaint();
     if (!isEffectivelyPaused() && scaleAnimationId === null) {
       scaleAnimationId = requestAnimationFrame(animateScale);
     }
@@ -598,6 +616,7 @@ function installFullscreenShaders(): void {
     if (instance !== target || isVideoActive || disposed) return;
     highlightLuminance = nextLuminance;
     applyBrightness();
+    requestPaint();
     if (!isLoopRunning) {
       target.renderFrame();
     }
@@ -645,6 +664,8 @@ function installFullscreenShaders(): void {
       return;
     }
     if (isVideoActive) {
+      // A track change in video mode still needs the new video frames painted.
+      requestPaint();
       currentImageUrl = url;
       return;
     }
@@ -756,6 +777,7 @@ function installFullscreenShaders(): void {
           return;
         }
         if (videoSource !== playable) return;
+        requestPaint();
         videoUnavailableSince = null;
         if (!isVideoActive) {
           isVideoActive = true;
@@ -767,7 +789,7 @@ function installFullscreenShaders(): void {
           applyBrightness();
         }
       }
-      sampleVideoBrightness(now);
+      if (!isFrozen()) sampleVideoBrightness(now);
       return;
     }
 
@@ -802,6 +824,8 @@ function installFullscreenShaders(): void {
       renderAnimationId = null;
     }
     lastRenderAt = Number.NEGATIVE_INFINITY;
+    paintMs = null;
+    paintUntil = null;
     mediaObserver?.disconnect();
     mediaObserver = null;
     isVideoActive = false;
@@ -927,8 +951,7 @@ function installFullscreenShaders(): void {
     }
   });
 
-  window.addEventListener("focus", syncWindowFocus, true);
-  window.addEventListener("blur", syncWindowFocus, true);
+  inactivity.attach(window, document);
 
   document.addEventListener("visibilitychange", () => {
     applyVisibilityChange(document.visibilityState === "visible");
@@ -995,8 +1018,7 @@ function installFullscreenShaders(): void {
 
   window.addEventListener("pagehide", () => {
     disposed = true;
-    window.removeEventListener("focus", syncWindowFocus, true);
-    window.removeEventListener("blur", syncWindowFocus, true);
+    inactivity.detach();
     destroyMount();
   });
 
