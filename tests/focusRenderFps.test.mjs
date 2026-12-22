@@ -27,7 +27,7 @@ const pageFetchUrl = moduleUrl(`export const pageFetch = async () => { throw new
 const videoSettingsUrl = moduleUrl(readTs("../shared/utils/videoSettings.ts"));
 const adStateUrl = moduleUrl(readTs("../contents/lib/adState.ts"));
 const artworkBrightnessUrl = moduleUrl(`
-  export const measureArtworkHighlight = async () => 0.5;
+  export const measureArtworkHighlight = async () => { await globalThis.__highlightGate; return 0.5; };
   export const brightnessForHighlight = () => 1;
   export const measureHighlightLuminance = () => 0.5;
 `);
@@ -779,4 +779,145 @@ test("la ventana de letras congela su fondo tras 3 s sin foco", async () => {
   } finally {
     restoreGlobals();
   }
+});
+
+const changeMainCover = env => {
+  const img = env.document.createElement("img");
+  img.src = "https://lh3.googleusercontent.com/next=w544-h544";
+  env.document.querySelector = selector => (selector.includes("img") ? img : null);
+  return kawarpManager.updateKawarpImage("player");
+};
+const settle = async env => {
+  for (let i = 0; i < 10; i++) {
+    env.frame();
+    await env.flush();
+  }
+};
+const assertFullFade = (instance, label) => {
+  const fadeMs = instance.transitionDuration;
+  assert.ok(instance.renderTimes.length >= framesFor(fadeMs) - 10, `${label}: ${instance.renderTimes.length} frames`);
+  assert.ok(instance.renderTimes.at(-1) - instance.renderTimes[0] >= fadeMs - 100, `${label}: runs to the end`);
+};
+
+test("con la medición de brillo lenta el fundido se pinta desde que carga la imagen", async () => {
+  await withMain({ focused: false }, "player-page", async (env, instance) => {
+    runFrames(env, framesFor(4000));
+    let release;
+    globalThis.__highlightGate = new Promise(resolve => (release = resolve));
+    try {
+      instance.renderTimes.length = 0;
+      const update = changeMainCover(env);
+      await settle(env);
+      runFrames(env, framesFor(instance.transitionDuration + 500));
+      assertFullFade(instance, "main");
+      assert.equal(rendersDuring(env, instance, 1000), 0);
+      release();
+      await update;
+      assert.equal(rendersDuring(env, instance, 1000), 0, "the late reading does not paint again");
+    } finally {
+      release();
+      delete globalThis.__highlightGate;
+    }
+  });
+});
+
+test("los beats no lanzan el zoom de una vista en pausa con pintado pendiente", async () => {
+  await withMain({ focused: false }, "player-page", async (env, instance) => {
+    runFrames(env, framesFor(4000));
+    kawarpManager.pauseKawarp("player", { immediate: true });
+    kawarpManager.updateKawarpSettings(makeSettings({ kawarpSaturation: 1.2 }), makeMultipliers());
+    runFrames(env, 120);
+    let calls = 0;
+    instance.setOptions = () => calls++;
+    kawarpManager.updateKawarpSpeed(makeSettings(), makeMultipliers({ isBeat: true, scaleMultiplier: 1.2 }));
+    runFrames(env, 30);
+    assert.equal(calls, 0);
+  });
+});
+
+test("la mini-ventana PiP no se congela con la ventana principal inactiva", async () => {
+  await withMain({ focused: false }, "player-page", async env => {
+    const pipDocument = new env.document.constructor(env.window);
+    const body = pipDocument.createElement("body");
+    body.parentNode = pipDocument;
+    body.prepend = child => body.insertBefore(child, body.firstChild);
+    pipDocument.body = body;
+    const pipWindow = {
+      document: pipDocument,
+      requestAnimationFrame: env.window.requestAnimationFrame,
+      cancelAnimationFrame: env.window.cancelAnimationFrame,
+    };
+    assert.equal(await kawarpManager.createPipKawarp(pipWindow, makeSettings(), makeMultipliers(), null), true);
+    const pip = KawarpStub.instances.at(-1);
+    runFrames(env, framesFor(4000));
+    assert.ok(rendersDuring(env, pip, 1000) >= 59);
+
+    let calls = 0;
+    pip.setOptions = () => calls++;
+    kawarpManager.updateKawarpSpeed(makeSettings(), makeMultipliers({ isBeat: true, scaleMultiplier: 1.2 }), "pip");
+    runFrames(env, 30);
+    assert.ok(calls > 0, "beats still animate the floating window");
+  });
+});
+
+const withFullscreen = async run => {
+  const env = createEnv({ focused: false });
+  installGlobals(env);
+  try {
+    KawarpStub.instances.length = 0;
+    await import(fullscreenUrl());
+    await env.flush();
+    const instance = KawarpStub.instances[0];
+    runFrames(env, framesFor(4000));
+    assert.equal(rendersDuring(env, instance, 1000), 0);
+    await run(env, instance);
+    env.window.dispatch("pagehide");
+  } finally {
+    restoreGlobals();
+  }
+};
+const changeFullscreenCover = env =>
+  env.window.dispatch("bls:fullscreen-media", { detail: { artworkUrl: "https://lh3.googleusercontent.com/next" } });
+
+test("la ventana de letras pinta el fundido completo estando inactiva y vuelve a congelar", async () => {
+  await withFullscreen(async (env, instance) => {
+    instance.renderTimes.length = 0;
+    changeFullscreenCover(env);
+    await settle(env);
+    runFrames(env, framesFor(instance.transitionDuration + 500));
+    assertFullFade(instance, "fullscreen");
+    assert.equal(rendersDuring(env, instance, 1000), 0);
+  });
+});
+
+test("la ventana de letras pinta el fundido aunque la medición de brillo tarde", async () => {
+  await withFullscreen(async (env, instance) => {
+    const pending = [];
+    globalThis.Image = class {
+      set src(_value) {
+        pending.push(() => this.onload?.());
+      }
+    };
+    instance.renderTimes.length = 0;
+    changeFullscreenCover(env);
+    await settle(env);
+    runFrames(env, framesFor(instance.transitionDuration + 500));
+    assertFullFade(instance, "fullscreen");
+    assert.ok(pending.length > 0, "the brightness reading is still pending");
+    for (const load of pending) load();
+    await env.flush();
+    assert.equal(rendersDuring(env, instance, 1000), 0);
+  });
+});
+
+test("los beats no lanzan el zoom de la ventana de letras inactiva", async () => {
+  await withFullscreen(async (env, instance) => {
+    let calls = 0;
+    instance.setOptions = () => calls++;
+    env.window.dispatch("bls:fullscreen-state", {
+      detail: { multipliers: makeMultipliers({ isBeat: true, scaleMultiplier: 1.2 }) },
+    });
+    runFrames(env, 30);
+    assert.equal(calls, 0);
+  });
 });

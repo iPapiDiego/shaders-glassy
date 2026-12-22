@@ -365,11 +365,14 @@ const loadArtwork = async (
 ): Promise<void> => {
   instance.transitionDuration = transitionDurationMs ?? state.lastSettings?.kawarpTransitionDuration ?? 1000;
   const highlightPromise = preparedHighlight ?? measureArtworkHighlight(url).catch(() => null);
-  const [, highlightLuminance] = await Promise.all([loadImageSafely(instance, url), highlightPromise]);
+  // The crossfade clock starts inside loadImage: paint from then on, not after the brightness reading.
+  const imageLoad = loadImageSafely(instance, url).then(() => {
+    if (state.instance === instance && !state.videoMode) requestPaint(state, instance.transitionDuration);
+  });
+  const [, highlightLuminance] = await Promise.all([imageLoad, highlightPromise]);
   if (state.instance !== instance || state.videoMode) return;
   state.highlightLuminance = highlightLuminance;
   applyArtworkBrightness(state);
-  requestPaint(state, instance.transitionDuration);
 };
 
 const animateScale = (state: KawarpState): void => {
@@ -824,8 +827,10 @@ const shouldRunLoopForState = (state: KawarpState): boolean => {
 };
 
 /** Inactive with nothing left to paint. The floating window never freezes. */
-const isFrozen = (state: KawarpState): boolean =>
-  inactivity.isInactive() && state.paintMs === null && state.pipWindow === null;
+const isFrozen = (state: KawarpState): boolean => isInactiveView(state) && state.paintMs === null;
+
+/** The floating window stays live whatever the main window's focus is. */
+const isInactiveView = (state: KawarpState): boolean => inactivity.isInactive() && state.pipWindow === null;
 
 /** New content (artwork, settings, video): keep painting through its crossfade, even while inactive. */
 const requestPaint = (state: KawarpState, transitionMs: number): void => {
@@ -1936,7 +1941,8 @@ const processImageTransition = async (
     if (options.instant) {
       state.transitionTimeoutId = null;
       instance.transitionDuration = 0;
-      instance.renderFrame();
+      // Frozen means the loop already painted it; a lone frame now would jump the phase.
+      if (!isFrozen(state)) instance.renderFrame();
       instance.transitionDuration = transitionDuration;
       state.isTransitioning = false;
       processQueuedImage(state, location);
@@ -2004,8 +2010,8 @@ export const updateKawarpSpeed = (
       return;
     }
 
-    // Beats must not wake the scale animation of a frozen background.
-    if (isFrozen(state)) return;
+    // Beats must not wake the scale animation while inactive, even with a paint still pending.
+    if (isInactiveView(state)) return;
 
     const beatChanged = state.lastMultipliers?.isBeat !== multipliers.isBeat;
     const speedChanged = state.lastMultipliers?.speedMultiplier !== multipliers.speedMultiplier || beatChanged;

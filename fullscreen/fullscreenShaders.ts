@@ -583,7 +583,7 @@ function installFullscreenShaders(): void {
     const motion = computeMotion();
     instance.animationSpeed = isEffectivelyPaused() ? 0 : motion.speed;
     targetScale = motion.scale;
-    if (!isEffectivelyPaused() && !isFrozen() && scaleAnimationId === null) {
+    if (!isEffectivelyPaused() && !inactivity.isInactive() && scaleAnimationId === null) {
       scaleAnimationId = requestAnimationFrame(animateScale);
     }
   };
@@ -612,12 +612,16 @@ function installFullscreenShaders(): void {
 
   const loadArtwork = async (target: Kawarp, url: string): Promise<void> => {
     target.transitionDuration = settings.kawarpTransitionDuration;
-    const [, nextLuminance] = await Promise.all([target.loadImage(url), measureImageHighlightViaImg(url)]);
+    // The crossfade clock starts inside loadImage: paint from then on, not after the brightness reading.
+    const imageLoad = target.loadImage(url).then(() => {
+      if (instance === target && !isVideoActive && !disposed) requestPaint();
+    });
+    const [, nextLuminance] = await Promise.all([imageLoad, measureImageHighlightViaImg(url)]);
     if (instance !== target || isVideoActive || disposed) return;
     highlightLuminance = nextLuminance;
     applyBrightness();
-    requestPaint();
-    if (!isLoopRunning) {
+    // Frozen means the loop already painted it; a lone frame now would jump the phase.
+    if (!isLoopRunning && !isFrozen()) {
       target.renderFrame();
     }
   };
